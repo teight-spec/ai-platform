@@ -44,7 +44,10 @@ class Filter:
         try:
             async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
                 r = await client.get(f"{self.valves.gate_url.rstrip('/')}/api/spend", params={"dept": dept, "chat_id": chat_id})
+                r.raise_for_status()
                 s = r.json()
+            if not isinstance(s, dict) or "name" not in s:
+                return body
         except Exception:
             return body  # 查不到额度时不影响正常使用，费用闸门仍会兜底拦截
         if s.get("blocked"):

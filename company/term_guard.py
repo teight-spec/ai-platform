@@ -130,8 +130,15 @@ def clean_tmp(now_ts):
             continue
         try:
             if os.path.isdir(p) and not os.path.islink(p):
-                size = sum(os.path.getsize(os.path.join(r, f)) for r, _d, fs in os.walk(p) for f in fs
-                           if os.path.isfile(os.path.join(r, f)))
+                size = 0
+                for r, _d, fs in os.walk(p):
+                    for fn in fs:
+                        fp = os.path.join(r, fn)
+                        if not os.path.islink(fp):
+                            try:
+                                size += os.lstat(fp).st_size
+                            except OSError:
+                                pass
                 shutil.rmtree(p, ignore_errors=True)
             else:
                 size = st.st_size

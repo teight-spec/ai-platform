@@ -308,7 +308,8 @@ class Setup:
                 self.bad(f"快捷指令 /{qc['command']} 设置失败：{e}")
 
     async def ensure_filter(self, gate_internal_url, all_codes):
-        content = open(os.path.join(HERE, "dept_budget_filter.py"), encoding="utf-8").read()
+        with open(os.path.join(HERE, "dept_budget_filter.py"), encoding="utf-8") as f:
+            content = f.read()
         form = {"id": FILTER_ID, "name": "部门额度显示", "content": content,
                 "meta": {"description": "对话前显示本部门本月已用金额，额度用完时提示"}}
         r = await self.client.get(self.url + f"/api/v1/functions/id/{FILTER_ID}", headers=self.h)
@@ -444,7 +445,8 @@ class Setup:
         p = os.path.join(folder, "基线.json")
         if not os.path.isfile(p):
             raise RuntimeError("还没有配置基线：请先在管理页点一次「一键初始化」")
-        base = json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as f:
+            base = json.load(f)
         await self.signin()
         now = await self.snapshot()
         diffs = []

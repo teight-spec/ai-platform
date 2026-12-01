@@ -15,6 +15,7 @@ stamp_internal.py —— 给交付文件统一打上「内部文件，禁止外�
 支持: .xlsx .xlsm  .docx  .pptx  .html/.htm  .pdf
 """
 import argparse
+import html
 import os
 import re
 import sys
@@ -176,7 +177,7 @@ def stamp_html(path, mark, dry=False):
         s = f.read()
     if "internal-mark-bar" in s:
         return "html: 已有标注，跳过"
-    block = HTML_BLOCK.format(mark=mark)
+    block = HTML_BLOCK.format(mark=html.escape(mark))
     if re.search(r"</body\s*>", s, re.I):
         s = re.sub(r"</body\s*>", block + "\n</body>", s, count=1, flags=re.I)
     else:
@@ -218,7 +219,9 @@ def stamp_pdf(path, mark, dry=False):
         except Exception:
             pass
 
-    reader = PdfReader(path)
+    with open(path, "rb") as f:
+        raw_pdf = f.read()
+    reader = PdfReader(io.BytesIO(raw_pdf))
     # 幂等：最后一页已有标注就跳过（重复运行不叠加）
     try:
         if mark in (reader.pages[-1].extract_text() or ""):

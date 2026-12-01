@@ -221,6 +221,16 @@ def to_num(s):
     return num, int(num.isna().sum())
 
 
+def _read_csv(path, header):
+    import pandas as pd
+    for enc in ("utf-8-sig", "gbk", "gb18030"):
+        try:
+            return pd.read_csv(path, header=header, encoding=enc, dtype=object)
+        except UnicodeDecodeError:
+            continue
+    raise ConfigError(f"{path} 编码无法识别")
+
+
 def load_sources(cfg, dept_dir, allow_missing=False):
     import pandas as pd
     out, meta, issues = {}, [], []
@@ -255,15 +265,7 @@ def load_sources(cfg, dept_dir, allow_missing=False):
             ext = os.path.splitext(f)[1].lower()
             try:
                 if ext in (".csv", ".txt"):
-                    df = None
-                    for enc in ("utf-8-sig", "gbk", "gb18030"):
-                        try:
-                            df = pd.read_csv(f, header=hdr, encoding=enc, dtype=object)
-                            break
-                        except UnicodeDecodeError:
-                            continue
-                    if df is None:
-                        raise ConfigError(f"{f} 编码无法识别")
+                    df = _read_csv(f, hdr)
                 else:
                     df = pd.read_excel(f, sheet_name=sheet, header=hdr, dtype=object,
                                        engine="xlrd" if ext == ".xls" else None)
@@ -308,13 +310,13 @@ def apply_filter(df, flt, label):
     for col, cond in flt.items():
         if col not in df.columns:
             raise ConfigError(f"{label} 的筛选列「{col}」不存在")
-        s = df[col].astype(str).str.strip()
+        s = df[col].fillna("").astype(str).str.strip()
         if isinstance(cond, dict):
             if "包含" in cond:
                 m = s.str.contains(str(cond["包含"]), regex=False)
             elif "不等于" in cond:
                 v = cond["不等于"]
-                m = ~s.isin([str(x) for x in (v if isinstance(v, list) else [v])])
+                m = ~s.isin([str(x).strip() for x in (v if isinstance(v, list) else [v])])
             else:
                 raise ConfigError(f"{label} 的筛选写法不支持：{cond}（可用：值、[值…]、{{\"包含\": …}}、{{\"不等于\": …}}）")
         else:
@@ -505,7 +507,7 @@ def compute(cfg, dept_dir, week):
         period_rows = df.loc[df["_周"].isin([week, prev])]
         labels = period_rows[col].astype("string").str.strip().replace("", "（空）").fillna("（空）")
 
-        def by_group(key, subset):
+        def by_group(key, subset, m=m):
             def value(w):
                 if w not in coverage[m["数据源"]]:
                     return None
@@ -762,7 +764,7 @@ def check_numbers(texts, facts):
             ok = False
             for a in allowed:
                 a = abs(a)
-                decs = len(raw.rstrip("%").split(".")[1]) if "." in raw else 0
+                decs = len(raw.rstrip("%").strip().split(".")[1]) if "." in raw else 0
                 tol = max(0.5 * 10 ** (-decs), 0.005 * a) + 1e-9
                 if abs(v - a) <= tol:
                     ok = True
@@ -1196,7 +1198,7 @@ def shutil_which(x):
 # ============================================================ check / draft
 def cmd_check(a):
     cfg = load_config(a.dept_dir, a.config)
-    sources, meta, issues = load_sources(cfg, a.dept_dir)
+    sources, meta, _issues = load_sources(cfg, a.dept_dir)
     print("配置格式正确。")
     for s in meta:
         print(f"  [{s['数据源']}] {s['文件']}：{s['有效行数']} 行，{s['日期范围']}")
@@ -1219,7 +1221,7 @@ def cmd_draft(a):
         raise ConfigError(f"找不到样本文件：{path}")
     ext = os.path.splitext(path)[1].lower()
     if ext in (".csv", ".txt"):
-        df = pd.read_csv(path, header=a.header - 1, dtype=object, encoding="utf-8-sig")
+        df = _read_csv(path, a.header - 1)
         sheet = 0
     else:
         sheet = a.sheet if a.sheet is not None else 0
@@ -1234,7 +1236,7 @@ def cmd_draft(a):
         s = df[c].dropna()
         if not len(s):
             continue
-        num, bad = to_num(s)
+        num, _bad = to_num(s)
         if num.notna().mean() >= 0.9:
             nums.append(c)
             continue
