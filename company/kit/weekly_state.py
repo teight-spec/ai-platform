@@ -97,19 +97,21 @@ class Inventory:
         manifest = []
         root = Path(os.path.abspath(dept))
         for source, opts in cfg.get("数据源", {}).items():
-            if not opts.get("文件"):
-                raise StateError(f"数据源「{source}」未配置文件")
-            pattern = opts["文件"]
+            pattern = opts.get("文件")
+            if not isinstance(pattern, str) or not pattern:
+                raise StateError(f"数据源「{source}」未配置有效的文件名")
             validate_pattern(root, pattern)
             group = []
             for name in find_files(root, pattern):
                 path = scoped(root, name)
                 display = Path(os.path.abspath(name)).relative_to(root).as_posix()
-                if path not in seen:
-                    copy = Path(scratch) / f"{len(seen):08d}{path.suffix}" if scratch is not None else None
+                kind = Path(display).suffix.lower()
+                cache_key = path, kind
+                if cache_key not in seen:
+                    copy = Path(scratch) / f"{len(seen):08d}{kind}" if scratch is not None else None
                     info, modified = file_info(path, copy)
-                    seen[path] = (copy, info, modified)
-                clone, info, modified = seen[path]
+                    seen[cache_key] = (copy, info, modified)
+                clone, info, modified = seen[cache_key]
                 group.append({"路径": display, "副本": clone, "修改时间": modified.strftime("%Y-%m-%d %H:%M"), **info})
             groups[source] = group
             manifest.append({"名称": source, "文件": [{k: x[k] for k in ("路径", "字节", "SHA256")} for x in group]})

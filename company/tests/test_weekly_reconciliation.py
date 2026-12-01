@@ -126,6 +126,32 @@ class SnapshotCases(unittest.TestCase):
         self.assertEqual(rec["源文件差异"], [])
         self.assertIn("小数", next(x for x in rec["指标差异"] if x["指标"] == "出库")["变动字段"])
 
+    def test_multiple_sources_paginate_below_footer(self):
+        from pptx import Presentation
+        from pptx.util import Inches
+        invoke(self.root,"prepare")
+        facts = json.loads((self.work / "facts.json").read_text())
+        row = facts["数据来源"][0]
+        facts["数据来源"] = [{**row, "文件":f"账本{i:02}.csv"} for i in range(20)]
+        path = weekly.render_deck(facts, ["测试"], {}, [], self.work)
+        deck = Presentation(path)
+        tables = [shape for slide in deck.slides for shape in slide.shapes if shape.has_table]
+        source = [shape for shape in tables if shape.table.cell(0, 0).text == "数据源"]
+        self.assertEqual(len(source), 3)
+        self.assertEqual(sum(len(shape.table.rows) - 1 for shape in source), 20)
+        self.assertTrue(any("账本19.csv" in cell.text for cell in source[-1].table.iter_cells()))
+        self.assertTrue(all(shape.top + shape.height < Inches(7.0) for shape in source))
+
+    def test_reconcile_reports_corrupt_input_without_replacing_the_draft(self):
+        invoke(self.root, "prepare")
+        before = (self.work / "facts.json").read_bytes()
+        self.warehouse.write_bytes(b"")
+        rec = json.loads(invoke(self.root, "reconcile", "--json"))
+        self.assertEqual(rec["状态"], "有差异")
+        self.assertIn("无法读取", rec["试算限制"])
+        self.assertEqual(rec["源文件差异"][0]["动作"], "改版")
+        self.assertEqual((self.work / "facts.json").read_bytes(), before)
+
     def test_mid_conversion_edit_leaves_no_revision(self):
         invoke(self.root, "prepare")
         review_id = self.preview()["预审编号"]
@@ -175,6 +201,9 @@ class SnapshotCases(unittest.TestCase):
         book.save(raw)
         rec = json.loads(invoke(self.root,"reconcile","--json"))
         self.assertEqual({(r["动作"],r["数据源"]) for r in rec["源文件差异"]}, {("改版","仓库"),("新增","财务")})
+        new_finance = next(r for r in rec["源文件差异"] if r["数据源"] == "财务")
+        self.assertIsNone(new_finance["原本周行数"])
+        self.assertEqual(new_finance["新本周行数"], 1)
         finance = next(r for r in rec["指标差异"] if r["指标"] == "开票")
         self.assertEqual((finance["原本周"],finance["新本周"]),("—","31元"))
         self.assertIn("输入已变更",invoke(self.root,"render","--expect-review",first,result=2))

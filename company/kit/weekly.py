@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from zipfile import BadZipFile
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -234,14 +235,16 @@ def load_sources(cfg, dept_dir, allow_missing=False, snapshot=None):
     out, meta, issues = {}, [], []
     for name, src in cfg["数据源"].items():
         pattern = src.get("文件")
-        if not pattern:
+        if not isinstance(pattern, str) or not pattern:
             raise ConfigError(f"数据源「{name}」缺少「文件」")
         if snapshot is not None:
             sources = [(f["副本"], f["路径"], f["修改时间"]) for f in snapshot.groups[name]]
         else:
-            files = [state.scoped(dept_dir, f) for f in find_files(dept_dir, pattern)]
-            sources = [(p, os.path.relpath(p, Path(dept_dir).resolve()),
-                        dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")) for p in files]
+            sources = []
+            for f in find_files(dept_dir, pattern):
+                p = state.scoped(dept_dir, f)
+                sources.append((p, Path(os.path.relpath(f, dept_dir)).as_posix(),
+                                dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")))
         hdr = int(src.get("表头行", 1)) - 1
         sheet = src.get("sheet", 0)
         date_col = src.get("日期列")
@@ -265,7 +268,7 @@ def load_sources(cfg, dept_dir, allow_missing=False, snapshot=None):
             continue
         frames = []
         for f, rel, _ in sources:
-            ext = os.path.splitext(f)[1].lower()
+            ext = os.path.splitext(rel)[1].lower()
             try:
                 if ext in (".csv", ".txt"):
                     df = None
@@ -280,10 +283,10 @@ def load_sources(cfg, dept_dir, allow_missing=False, snapshot=None):
                 else:
                     df = pd.read_excel(f, sheet_name=sheet, header=hdr, dtype=object,
                                        engine="xlrd" if ext == ".xls" else None)
-            except ValueError as e:
+            except (ValueError, BadZipFile, OSError, ImportError) as e:
                 if "Worksheet" in str(e) or "sheet" in str(e).lower():
-                    raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(rel)} 里没有 sheet「{sheet}」")
-                raise
+                    raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(rel)} 里没有 sheet「{sheet}」") from e
+                raise ConfigError(f"数据源「{name}」的「{rel}」无法读取（{type(e).__name__}），请核对表格式或重新导出。") from e
             df.columns = [str(c).strip() for c in df.columns]
             df = df.dropna(how="all")
             if date_col not in df.columns:
@@ -383,7 +386,10 @@ def read_history(dept_dir):
 
 def write_history(dept_dir, week, metrics):
     import csv
-    import fcntl
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise state.StateError("当前系统不支持台账锁，请用部门容器更新正式周报历史") from exc
     p = state.safe_child(dept_dir, HISTORY_REL)
     p.parent.mkdir(parents=True, exist_ok=True)
     lock = state.safe_child(p.parent, ".history.lock")
@@ -418,6 +424,12 @@ def compute(cfg, dept_dir, week, snapshot=None, history=None):
     weeks = weeks_back(week, n)
     prev = weeks[-2]
     mon, sun = week_range(week)
+    counted = {name: df.loc[df["_周"].isin([week, prev])].groupby(["_文件", "_周"]).size().to_dict()
+               for name, df in sources.items()}
+    for item in meta:
+        counts = counted.get(item["数据源"], {})
+        item["本周行数"] = int(counts.get((item["文件"], week), 0))
+        item["上周行数"] = int(counts.get((item["文件"], prev), 0))
     history = read_history(dept_dir) if history is None else history
     coverage = {name: set(df["_周"]) for name, df in sources.items()}
     for name, df in sources.items():
@@ -691,7 +703,8 @@ def write_facts_md(facts, out_dir):
     L.append("\n## 数据质量（会原样放进 PPT 的「数据说明」页）")
     L += [f"- {x}" for x in facts["数据质量"]] or ["- 未发现问题"]
     L.append("\n## 数据来源")
-    L += [f"- {s['数据源']}：{s['文件']}，{s['有效行数']} 行，{s['日期范围']}" for s in facts["数据来源"]]
+    L += [f"- {s['数据源']}：{s['文件']}，本周 {s['本周行数']} 行 / 上周 {s['上周行数']} 行；"
+          f"全部 {s['有效行数']} 行，{s['日期范围']}" for s in facts["数据来源"]]
     L += ["", "## 下一步", "编辑同目录的 结论.json：", "- 核心结论：保留或替换 1~3 个指标引用，比较方式为 本周、环比 或 目标。程序从当前事实快照组成句子，不用抄数字；旧的自由文本仅校验数字范围，不证明归属。",
           "- 异常说明：上面每个异常指标写一句原因推测，不确定就写「原因待确认」；",
           "- 下周关注：不超过 3 条。", "改完运行 review；需要锁定预审内容时用 render --expect-review <预审编号>。"]
@@ -793,6 +806,12 @@ def cmd_reconcile(a):
     cfg = load_config(a.dept_dir, a.config)
     manifest, current, problem = measured(cfg, a.dept_dir, old["周次"])
     changed, files = state.compare(expected, manifest)
+    before = {(x["数据源"], x["文件"]): x for x in old["数据来源"]}
+    after = {(x["数据源"], x["文件"]): x for x in current["数据来源"]} if current is not None else {}
+    for item in files:
+        key = item["数据源"], item["文件"]
+        item["原本周行数"] = before.get(key, {}).get("本周行数")
+        item["新本周行数"] = after.get(key, {}).get("本周行数")
     report = {"周次": old["周次"], "状态": "有差异" if changed or files or problem else "一致",
               "其他差异": changed, "源文件差异": files,
               "指标差异": metric_changes(old, current) if current is not None else [], "试算限制": problem}
@@ -801,7 +820,9 @@ def cmd_reconcile(a):
         return
     print(f"{old['周次']} · 当前输入与准备稿：{report['状态']}")
     for record in report["源文件差异"]:
-        print(f"  {record['动作']}：{record['数据源']} · {record['文件']}")
+        before, after = (record[x] for x in ("原本周行数","新本周行数"))
+        changes = f"（本周行数 {before if before is not None else '—'} → {after if after is not None else '—'}）"
+        print(f"  {record['动作']}：{record['数据源']} · {record['文件']}{changes}")
     for detail in changed:
         print(f"  {detail}")
     for item in report["指标差异"]:
@@ -947,7 +968,7 @@ def stable_facts(facts):
 
 
 def read_review(out_dir, facts, require_bound=False):
-    p = os.path.join(out_dir, "结论.json")
+    p = state.safe_child(out_dir, "结论.json")
     if not os.path.isfile(p):
         raise ConfigError(f"找不到 {p}，先运行 prepare")
     try:
@@ -1012,7 +1033,7 @@ def load_conclusions(out_dir, facts):
 def prepared(a):
     week = norm_week(a.week) if a.week else default_week()
     out_dir = report_dir(a.dept_dir, week)
-    fp = os.path.join(out_dir, "facts.json")
+    fp = state.safe_child(out_dir, "facts.json")
     if not os.path.isfile(fp):
         raise ConfigError(f"{week} 还没有 prepare（找不到 {fp}）")
     try:
@@ -1270,14 +1291,29 @@ def render_deck(facts, core, notes, focus, out_dir, manual_lines=()):
     q = f["数据质量"] or ["未发现数据问题"]
     _text(s, 7.1, 2.2, 5.5, 4.4, [f"· {x}" for x in q[:8]], size=11.5, color="404040")
 
-    # 7 数据来源与口径
-    s = d.slide("数据来源与口径", "本周指标取自本期源数据；历史回填和值的口径见数据表。")
-    rows = [["数据源", "文件", "有效行数", "日期范围"]] + \
-           [[x["数据源"], x["文件"], f"{x['有效行数']:,}", x["日期范围"]] for x in f["数据来源"][:6]]
-    _table(s, 0.5, 1.55, 12.33, rows, [1.6, 5.5, 1.2, 3.0], size=10.5, row_h=0.36)
-    y2 = 1.75 + 0.36 * len(rows)
-    rows = [["指标", "口径"]] + [[m["名称"], m["口径"]] for m in f["指标"][:10]]
-    _table(s, 0.5, y2, 12.33, rows, [2.2, 10.1], size=10.5, row_h=0.34)
+    # 主报告不裁掉后台账所需的来源；分页给足空间，原始长文件名仍在 Excel。
+    def paged(title, subtitle, header, contents, widths):
+        batch = 8
+        totals = max(1, math.ceil(len(contents) / batch))
+        for i in range(totals):
+            suffix = f"（{i + 1}/{totals}）" if totals > 1 else ""
+            slide = d.slide(title + suffix, subtitle)
+            page = contents[i * batch:(i + 1) * batch]
+            _table(slide, 0.5, 1.55, 12.33, [header, *page], widths, size=12, row_h=0.58)
+
+    def compact(value, limit):
+        value = str(value)
+        return value if len(value) <= limit else value[:limit // 2] + "…" + value[-(limit // 2):]
+
+    has_week_counts = all("本周行数" in x and "上周行数" in x for x in f["数据来源"])
+    header = ["数据源", "文件", "本周 / 上周行数" if has_week_counts else "有效行数", "日期范围"]
+    rows = [[compact(x["数据源"], 16), compact(x["文件"], 58),
+             f"{x['本周行数']:,} / {x['上周行数']:,}" if has_week_counts else f"{x['有效行数']:,}",
+             x["日期范围"]] for x in f["数据来源"]]
+    paged("收表与覆盖", "展示可读日期的数据行数，不代表上游已报齐；完整文件路径见同版 Excel。",
+          header, rows, [1.6, 5.5, 2.0, 3.23])
+    paged("指标口径", "本周指标取自本期源数据；历史回填、筛选细节见同版 Excel。",
+          ["指标", "口径"], [[compact(m["名称"], 23), compact(m["口径"], 105)] for m in f["指标"]], [2.9, 9.43])
 
     name = f"周报_{f['部门']}_{f['周次']}.pptx"
     path = os.path.join(out_dir, name)
