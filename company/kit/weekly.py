@@ -132,6 +132,8 @@ def load_config(dept_dir, path=None):
             errs.append(f"分组对比「{g.get('名称')}」的前N必须是正整数")
         if not g.get("分组列"):
             errs.append(f"分组对比「{g.get('名称')}」缺少「分组列」")
+    if not cfg.get("指标"):
+        errs.append("至少配置一个指标")
     if errs:
         raise ConfigError("周报配置有问题：\n  - " + "\n  - ".join(errs))
     calculation_order(cfg["指标"])
@@ -810,7 +812,7 @@ def describe_claim(ref, metrics):
             **({"上周来源": m.get("上周来源", "旧快照：见数据来源")} if view == "环比" else {})}
 
 
-def read_review(out_dir, facts):
+def read_review(out_dir, facts, require_bound=False):
     import hashlib
     p = os.path.join(out_dir, "结论.json")
     if not os.path.isfile(p):
@@ -851,6 +853,10 @@ def read_review(out_dir, facts):
             errs.append(f"核心结论第 {i} 条应为指标引用或文字")
     if not 1 <= len(core) <= 3:
         errs.append(f"「核心结论」要写 1~3 条，现在是 {len(core)} 条")
+    if require_bound:
+        manual = [str(i) for i, r in enumerate(core, 1) if r["依据"] == "人工文字"]
+        if manual:
+            errs.append("本次要求核心结论全部引用指标，请将第 " + "、".join(manual) + " 条人工文字改为指标引用")
     if len(focus) > 3:
         errs.append("「下周关注」不超过 3 条")
     prose = [v["文本"] for v in core if v["依据"] == "人工文字"] + focus + list(notes.values())
@@ -878,13 +884,21 @@ def prepared(a):
     fp = os.path.join(out_dir, "facts.json")
     if not os.path.isfile(fp):
         raise ConfigError(f"{week} 还没有 prepare（找不到 {fp}）")
-    with open(fp, encoding="utf-8") as f:
-        return out_dir, json.load(f)
+    try:
+        with open(fp, encoding="utf-8") as f:
+            facts = json.load(f)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"{week} 的事实快照无法读取，请重跑 prepare") from exc
+    if not isinstance(facts, dict) or facts.get("周次") != week or not all(
+        isinstance(facts.get(key), list) for key in ("指标", "分组", "异常", "数据来源", "数据质量")
+    ):
+        raise ConfigError(f"事实快照不属于 {week} 或字段不完整，请重跑 prepare")
+    return out_dir, facts
 
 
 def cmd_review(a):
     out_dir, facts = prepared(a)
-    review = read_review(out_dir, facts)
+    review = read_review(out_dir, facts, a.require_bound)
     if a.json:
         print(json.dumps(review, ensure_ascii=False, indent=2))
         return
@@ -1026,7 +1040,7 @@ class Deck:
         self.prs.save(path)
 
 
-def render_deck(facts, core, notes, focus, out_dir):
+def render_deck(facts, core, notes, focus, out_dir, manual_lines=()):
     f = facts
     d = Deck(f)
     ms = {m["名称"]: m for m in f["指标"]}
@@ -1045,7 +1059,9 @@ def render_deck(facts, core, notes, focus, out_dir):
     _text(s, 1.0, 6.7, 11, 0.4, MARK, size=11, color=ORANGE, bold=True)
 
     # 2 本周结论 + KPI 卡片
-    s = d.slide("本周结论", f"对比上周 {f['上周']}；绿色=好转，橙色=变差")
+    explanation = (f"第 {'、'.join(map(str, manual_lines))} 条为人工表述，数字归属需人工核实" if manual_lines
+                   else "指标结论取自本期快照")
+    s = d.slide("本周结论", f"对比上周 {f['上周']}；{explanation}")
     y = 1.55
     for i, c in enumerate(core, 1):
         _rect(s, 0.5, y, 0.5, 0.5, BLUE)
@@ -1124,7 +1140,7 @@ def render_deck(facts, core, notes, focus, out_dir):
     _text(s, 7.1, 2.2, 5.5, 4.4, [f"· {x}" for x in q[:8]], size=11.5, color="404040")
 
     # 7 数据来源与口径
-    s = d.slide("数据来源与口径", "所有数字由 weekly.py 按「05_模板/周报配置.json」从原始文件计算，可复算")
+    s = d.slide("数据来源与口径", "本周指标取自本期源数据；历史回填和值的口径见数据表。")
     rows = [["数据源", "文件", "有效行数", "日期范围"]] + \
            [[x["数据源"], x["文件"], f"{x['有效行数']:,}", x["日期范围"]] for x in f["数据来源"][:6]]
     _table(s, 0.5, 1.55, 12.33, rows, [1.6, 5.5, 1.2, 3.0], size=10.5, row_h=0.36)
@@ -1140,12 +1156,15 @@ def render_deck(facts, core, notes, focus, out_dir):
 
 def cmd_render(a):
     out_dir, facts = prepared(a)
-    review = read_review(out_dir, facts)
+    review = read_review(out_dir, facts, a.require_bound)
     if a.expect_review and a.expect_review != review["预审编号"]:
         raise ConfigError("结论或事实已不同于指定预审版本，未生成文件。请重跑 review 后再交付。")
     core = [row["文本"] for row in review["核心结论"]]
     notes, focus = review["异常说明"], review["下周关注"]
-    pptx = render_deck(facts, core, notes, focus, out_dir)
+    manual = [i for i, row in enumerate(review["核心结论"], 1) if row["依据"] == "人工文字"]
+    pptx = render_deck(facts, core, notes, focus, out_dir, manual_lines=manual)
+    if manual:
+        print("提示：核心结论含人工表述，数字归属和业务解释需另行核实。")
     office = os.path.join(os.path.dirname(HERE), "office2pdf.py")
     stamp = os.path.join(os.path.dirname(HERE), "stamp_internal.py")
     if a.no_pdf:
@@ -1264,6 +1283,8 @@ def main():
         p.add_argument("--dept-dir", required=True, help="部门文件夹，如 ~/资材")
         p.add_argument("--week", help="周次，如 2026-W38；不写按默认规则")
         p.add_argument("--config", help="配置文件路径（默认 05_模板/周报配置.json）")
+        if name in ("review", "render"):
+            p.add_argument("--require-bound", action="store_true", help="要求核心结论全部引用指标；不限制异常说明及下周关注")
         if name == "review":
             p.add_argument("--json", action="store_true", help="输出可读取的结论及其来源，不改文件")
         if name == "prepare":

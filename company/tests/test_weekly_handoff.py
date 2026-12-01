@@ -60,6 +60,25 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(weekly.ConfigError, "找不到"):
             self.review(["出库本周98765件"])
 
+    def test_strict_mode_rejects_reused_numbers_before_editing_files(self):
+        self.review(["出库本周80件"])
+        for name in ("review", "render"):
+            flags = ["--no-pdf"] if name == "render" else []
+            msg = invoke(self.root, name, "--require-bound", *flags, result=2)
+            self.assertIn("第 1 条人工文字", msg)
+        self.assertFalse(list(self.out.glob("*.pptx")))
+        self.review([{"指标":"出库","比较":"本周"}], 异常说明={"出库":"原因待确认"})
+        self.assertIn("指标引用", invoke(self.root,"review","--require-bound"))
+
+    def test_invalid_snapshot_explains_how_to_recover(self):
+        self.review([{"指标":"出库","比较":"本周"}])
+        (self.out / "facts.json").write_text("{")
+        self.assertIn("重跑 prepare",invoke(self.root,"review",result=2))
+        f = self.facts.copy()
+        f["周次"] = "2026-W37"
+        dump(self.out/"facts.json", f)
+        self.assertIn("重跑 prepare",invoke(self.root,"review",result=2))
+
     def test_reviewer_is_readonly_and_id_guards_handoff(self):
         old = self.review([{"指标":"出库","比较":"本周"}])
         orig = {p:p.stat().st_mtime_ns for p in self.out.glob("*")}
