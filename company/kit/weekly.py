@@ -18,7 +18,9 @@ weekly.py —— 数字表格型周报的固定出数工具（可选）
     ② AI 读 facts.md，只改写 结论.json（核心结论 1~3 条、异常说明、下周关注）
     ③ python3 /opt/company/kit/weekly.py render  --dept-dir ~/资材 --week 2026-W38
         → 用 review 可预审；加 --expect-review <编号> 锁定该版本 → 生成 PPT → 转 PDF（PPT 移到「底稿」）→ 加内部标注
-        → 交付：03_周报/2026-W38/周报_<部门>_2026-W38.pdf
+        → 交付：已交付/<预审编号>/ 内同版 PDF、Excel 与回执（旧路径仍有兼容副本）
+
+源表补齐或更正时：先 reconcile 对账，再 prepare/review；正式版可用 verify --review-id 核对。
 
 不写 --week 时：周五、周六、周日默认本周，周一到周四默认上周。
 """
@@ -32,9 +34,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import weekly_state as state
 
 CONFIG_REL = os.path.join("05_模板", "周报配置.json")
 HISTORY_REL = os.path.join("03_周报", "指标历史.csv")
@@ -140,6 +145,8 @@ def load_config(dept_dir, path=None):
     cfg.setdefault("趋势周数", 8)
     cfg.setdefault("异常阈值", 0.2)
     cfg.setdefault("部门", os.path.basename(os.path.normpath(dept_dir)))
+    if not isinstance(cfg["部门"], str) or not cfg["部门"].strip() or any(x in cfg["部门"] for x in ("/", "\\", "\0")):
+        raise ConfigError("部门名称须为普通名称，不能包含目录分隔符")
     return cfg
 
 
@@ -207,6 +214,7 @@ def eval_formula(expr, values):
 
 # ============================================================ 读数据
 def find_files(dept_dir, pattern):
+    state.validate_pattern(dept_dir, pattern)
     pat = pattern if os.path.isabs(pattern) else os.path.join(dept_dir, pattern)
     files = sorted(set(glob.glob(pat, recursive=True)))
     return [f for f in files if os.path.isfile(f) and not os.path.basename(f).startswith(("~$", "."))
@@ -221,20 +229,25 @@ def to_num(s):
     return num, int(num.isna().sum())
 
 
-def load_sources(cfg, dept_dir, allow_missing=False):
+def load_sources(cfg, dept_dir, allow_missing=False, snapshot=None):
     import pandas as pd
     out, meta, issues = {}, [], []
     for name, src in cfg["数据源"].items():
         pattern = src.get("文件")
         if not pattern:
             raise ConfigError(f"数据源「{name}」缺少「文件」")
-        files = find_files(dept_dir, pattern)
+        if snapshot is not None:
+            sources = [(f["副本"], f["路径"], f["修改时间"]) for f in snapshot.groups[name]]
+        else:
+            files = [state.scoped(dept_dir, f) for f in find_files(dept_dir, pattern)]
+            sources = [(p, os.path.relpath(p, Path(dept_dir).resolve()),
+                        dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")) for p in files]
         hdr = int(src.get("表头行", 1)) - 1
         sheet = src.get("sheet", 0)
         date_col = src.get("日期列")
         if not date_col:
             raise ConfigError(f"数据源「{name}」缺少「日期列」（周报要按日期分周）")
-        if not files:
+        if not sources:
             msg = f"数据源「{name}」找不到文件：{pattern}"
             if not allow_missing:
                 raise ConfigError(f"{msg}（相对于 {dept_dir}）")
@@ -251,7 +264,7 @@ def load_sources(cfg, dept_dir, allow_missing=False):
                          "日期范围": "无源文件", "修改时间": ""})
             continue
         frames = []
-        for f in files:
+        for f, rel, _ in sources:
             ext = os.path.splitext(f)[1].lower()
             try:
                 if ext in (".csv", ".txt"):
@@ -263,20 +276,20 @@ def load_sources(cfg, dept_dir, allow_missing=False):
                         except UnicodeDecodeError:
                             continue
                     if df is None:
-                        raise ConfigError(f"{f} 编码无法识别")
+                        raise ConfigError(f"「{rel}」编码无法识别")
                 else:
                     df = pd.read_excel(f, sheet_name=sheet, header=hdr, dtype=object,
                                        engine="xlrd" if ext == ".xls" else None)
             except ValueError as e:
                 if "Worksheet" in str(e) or "sheet" in str(e).lower():
-                    raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(f)} 里没有 sheet「{sheet}」")
+                    raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(rel)} 里没有 sheet「{sheet}」")
                 raise
             df.columns = [str(c).strip() for c in df.columns]
             df = df.dropna(how="all")
             if date_col not in df.columns:
-                raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(f)} 没有日期列「{date_col}」。"
+                raise ConfigError(f"数据源「{name}」：文件 {os.path.basename(rel)} 没有日期列「{date_col}」。"
                                   f"现有列：{'、'.join(list(df.columns)[:20])}")
-            df["_文件"] = os.path.relpath(f, dept_dir)
+            df["_文件"] = rel
             frames.append(df)
         df = pd.concat(frames, ignore_index=True)
         dates = pd.to_datetime(df[date_col], errors="coerce")
@@ -288,16 +301,16 @@ def load_sources(cfg, dept_dir, allow_missing=False):
         df["_周"] = [week_of(d) for d in df["_日期"]]
         cols = [c for c in df.columns if not c.startswith("_")]
         dup = int(df.duplicated(subset=cols).sum())
-        if dup and len(files) > 1:
+        if dup and len(sources) > 1:
             issues.append(f"数据源「{name}」在不同文件之间有 {dup} 行完全相同，可能重复放了文件（未自动去重，请核对）")
         elif dup:
             issues.append(f"数据源「{name}」有 {dup} 行完全相同（未自动去重，请核对是否为重复录入）")
         out[name] = df
-        for f in files:
-            sub = df[df["_文件"] == os.path.relpath(f, dept_dir)]
-            meta.append({"数据源": name, "文件": os.path.relpath(f, dept_dir), "有效行数": int(len(sub)),
+        for _, rel, modified in sources:
+            sub = df[df["_文件"] == rel]
+            meta.append({"数据源": name, "文件": rel, "有效行数": int(len(sub)),
                          "日期范围": f"{sub['_日期'].min()} ~ {sub['_日期'].max()}" if len(sub) else "无有效日期",
-                         "修改时间": dt.datetime.fromtimestamp(os.path.getmtime(f)).strftime("%Y-%m-%d %H:%M")})
+                         "修改时间": modified})
     return out, meta, issues
 
 
@@ -354,7 +367,7 @@ def scale(m, v):
 # ============================================================ 计算
 def read_history(dept_dir):
     import csv
-    p = os.path.join(dept_dir, HISTORY_REL)
+    p = state.safe_child(dept_dir, HISTORY_REL)
     h = {}
     if os.path.isfile(p):
         with open(p, encoding="utf-8-sig") as f:
@@ -370,30 +383,42 @@ def read_history(dept_dir):
 
 def write_history(dept_dir, week, metrics):
     import csv
-    p = os.path.join(dept_dir, HISTORY_REL)
-    rows = []
-    if os.path.isfile(p):
-        with open(p, encoding="utf-8-sig") as f:
-            rows = [r for r in csv.DictReader(f) if r.get("周次") != week]
+    import fcntl
+    p = state.safe_child(dept_dir, HISTORY_REL)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock = state.safe_child(p.parent, ".history.lock")
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    for m in metrics:
-        if m["本周"] is not None:
-            rows.append({"周次": week, "指标": m["名称"], "值": m["本周"], "单位": m["单位"], "生成时间": now})
-    rows.sort(key=lambda r: (r["周次"], r["指标"]))
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["周次", "指标", "值", "单位", "生成时间"])
-        w.writeheader()
-        w.writerows(rows)
+    with lock.open("a", encoding="utf-8") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        previous = []
+        if p.is_file():
+            with p.open(encoding="utf-8-sig") as f:
+                previous = list(csv.DictReader(f))
+        rows = [r for r in previous if r.get("周次") != week]
+        confirmed = [{"周次": week, "指标": m["名称"], "值": m["本周"], "单位": m["单位"], "生成时间": now}
+                     for m in metrics if m["本周"] is not None]
+        current = {r["指标"]: (str(r["值"]), r["单位"]) for r in confirmed}
+        old = {r.get("指标"): (r.get("值"), r.get("单位")) for r in previous if r.get("周次") == week}
+        if current == old:
+            return
+        rows.extend(confirmed)
+        rows.sort(key=lambda r: (r["周次"], r["指标"]))
+        with tempfile.TemporaryDirectory(prefix=".历史-", dir=p.parent) as tmp:
+            staged = Path(tmp) / p.name
+            with staged.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["周次", "指标", "值", "单位", "生成时间"], extrasaction="ignore")
+                w.writeheader()
+                w.writerows(rows)
+            os.replace(staged, p)
 
 
-def compute(cfg, dept_dir, week):
-    sources, meta, issues = load_sources(cfg, dept_dir, allow_missing=True)
+def compute(cfg, dept_dir, week, snapshot=None, history=None):
+    sources, meta, issues = load_sources(cfg, dept_dir, allow_missing=True, snapshot=snapshot)
     n = max(2, int(cfg["趋势周数"]))
     weeks = weeks_back(week, n)
     prev = weeks[-2]
     mon, sun = week_range(week)
-    history = read_history(dept_dir)
+    history = read_history(dept_dir) if history is None else history
     coverage = {name: set(df["_周"]) for name, df in sources.items()}
     for name, df in sources.items():
         wk = df[df["_周"] == week]
@@ -676,32 +701,132 @@ def write_facts_md(facts, out_dir):
     return p
 
 
+def report_dir(dept, week):
+    return state.safe_child(dept, f"03_周报/{week}")
+
+
+def live_history(cfg, dept, week):
+    relevant = set(weeks_back(week, max(2, int(cfg["趋势周数"])))) - {week}
+    names = {m["名称"] for m in cfg["指标"] if "公式" not in m}
+    return {(w, n): v for (w, n), v in read_history(dept).items() if w in relevant and n in names}
+
+
+def measured(cfg, dept, week):
+    history = live_history(cfg, dept, week)
+    with state.captured(cfg, dept, history, find_files) as snap:
+        try:
+            facts = compute(cfg, dept, week, snapshot=snap, history=history)
+        except ConfigError as exc:
+            return snap.manifest, None, str(exc)
+    facts["输入清单"] = snap.manifest
+    return snap.manifest, facts, None
+
+
+def prepared_assets(facts):
+    mats = facts.get("准备文件")
+    if not isinstance(mats, dict) or not isinstance(mats.get("数据"), str) or not isinstance(mats.get("文件"), dict):
+        raise state.StateError("这份旧稿没有文件核对清单，请重跑 prepare")
+    xlsx = mats["数据"]
+    if Path(xlsx).name != xlsx or not xlsx.endswith(".xlsx"):
+        raise state.StateError("准备稿数据表的文件名不对，请重跑 prepare")
+    charts = [p for group in facts["图表"].values() for p in group.values()]
+    return xlsx, [xlsx, *charts], mats["文件"]
+
+
 def cmd_prepare(a):
     week = norm_week(a.week) if a.week else default_week()
     cfg = load_config(a.dept_dir, a.config)
-    facts = compute(cfg, a.dept_dir, week)
-    out_dir = os.path.join(a.dept_dir, "03_周报", week)
-    os.makedirs(out_dir, exist_ok=True)
-    make_charts(facts, out_dir)
-    xlsx = write_workbook(facts, out_dir)
-    with open(os.path.join(out_dir, "facts.json"), "w", encoding="utf-8") as f:
-        json.dump(facts, f, ensure_ascii=False, indent=1, default=str)
-    with open(os.path.join(out_dir, "配置快照.json"), "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=1)
-    concl = os.path.join(out_dir, "结论.json")
-    if not os.path.exists(concl) or a.reset:
+    _, facts, problem = measured(cfg, a.dept_dir, week)
+    if facts is None:
+        raise ConfigError(problem)
+    out_dir = report_dir(a.dept_dir, week)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".准备-", dir=out_dir) as tmp:
+        stage = Path(tmp)
+        make_charts(facts, stage)
+        xlsx = Path(write_workbook(facts, stage)).name
+        names = [xlsx] + [p for group in facts["图表"].values() for p in group.values()]
+        facts["准备文件"] = {"数据": xlsx, "文件": state.gather(stage, names)}
+        write_facts_md(facts, stage)
+        state.atomic_json(stage / "配置快照.json", cfg)
+        state.atomic_json(stage / "facts.json", facts)
+        for name in [*names, "facts.md", "配置快照.json", "facts.json"]:
+            dst = state.safe_child(out_dir, name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(stage / name, dst)
+    concl = out_dir / "结论.json"
+    if not concl.exists() or a.reset:
         tpl = {"核心结论": suggested_claims(facts),
                "异常说明": {x["指标"]: "原因待确认" for x in facts["异常"]},
                "下周关注": [""]}
-        with open(concl, "w", encoding="utf-8") as f:
-            json.dump(tpl, f, ensure_ascii=False, indent=1)
-    md = write_facts_md(facts, out_dir)
-    write_history(a.dept_dir, week, facts["指标"])
+        state.atomic_json(concl, tpl)
     print(f"周次：{week}（{facts['日期范围']}），对比上周 {facts['上周']}")
     print(f"输出目录：{out_dir}")
-    print(f"  数据表：{os.path.basename(xlsx)}；图表 {len(facts['图表']['趋势']) + len(facts['图表']['分组'])} 张")
+    print(f"  数据表：{xlsx}；图表 {len(names) - 1} 张")
     print(f"  异常 {len(facts['异常'])} 项；数据质量提示 {len(facts['数据质量'])} 项")
-    print(f"下一步：读 {md}，然后改写 {concl}，用 review 查看结论，再运行 render。")
+    print(f"下一步：读 {out_dir / 'facts.md'}，必要时改写结论，再用 review 预审。此工作稿尚未交付。")
+
+
+def metric_changes(old, current):
+    prev = {m["名称"]: m for m in old["指标"]}
+    now = {m["名称"]: m for m in current["指标"]}
+    result = []
+    for n in dict.fromkeys([*prev, *now]):
+        a, b = prev.get(n), now.get(n)
+        fields = [k for k in ("本周", "上周", "单位", "显示", "小数", "口径", "目标", "方向")
+                  if a is not None and b is not None and a.get(k) != b.get(k)]
+        if a is None or b is None or fields:
+            result.append({"指标": n, "状态": "新增" if a is None else "移除" if b is None else "变更",
+                           "变动字段": fields,
+                           "原本周": show(a, a["本周"]) if a is not None else None,
+                           "新本周": show(b, b["本周"]) if b is not None else None,
+                           "原上周": show(a, a["上周"]) if a is not None else None,
+                           "新上周": show(b, b["上周"]) if b is not None else None})
+    return result
+
+
+def cmd_reconcile(a):
+    _, old = prepared(a)
+    expected = old.get("输入清单")
+    if not expected:
+        raise state.StateError("旧稿没有输入清单，请先重新 prepare；不影响已交付的旧文件")
+    cfg = load_config(a.dept_dir, a.config)
+    manifest, current, problem = measured(cfg, a.dept_dir, old["周次"])
+    changed, files = state.compare(expected, manifest)
+    report = {"周次": old["周次"], "状态": "有差异" if changed or files or problem else "一致",
+              "其他差异": changed, "源文件差异": files,
+              "指标差异": metric_changes(old, current) if current is not None else [], "试算限制": problem}
+    if a.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    print(f"{old['周次']} · 当前输入与准备稿：{report['状态']}")
+    for record in report["源文件差异"]:
+        print(f"  {record['动作']}：{record['数据源']} · {record['文件']}")
+    for detail in changed:
+        print(f"  {detail}")
+    for item in report["指标差异"]:
+        print(f"  {item['状态']} {item['指标']}：本周 {item['原本周'] or '—'} → {item['新本周'] or '—'}；"
+              f"上周 {item['原上周'] or '—'} → {item['新上周'] or '—'}"
+              + ("（" + "、".join(item["变动字段"]) + "）" if item["变动字段"] else ""))
+    if problem:
+        print(f"  暂不能试算：{problem}")
+    if report["状态"] == "有差异":
+        print("没有修改工作稿。确认新表后先 prepare，再 review 和 render。")
+
+
+def require_current(a, facts):
+    expected = facts.get("输入清单")
+    if not expected:
+        raise state.StateError("这份旧稿没有输入清单，正式交付前请重新 prepare")
+    cfg = load_config(a.dept_dir, a.config)
+    history = live_history(cfg, a.dept_dir, facts["周次"])
+    latest = state.Inventory(cfg, a.dept_dir, history, find_files).manifest
+    changed, files = state.compare(expected, latest)
+    if changed or files:
+        tips = changed + [f"{r['动作']}「{r['文件']}」" for r in files]
+        raise state.StateError("输入已变更，未交付。"
+                               "先运行 reconcile 查看差异，再重新 prepare 和 review："
+                               + "；".join(tips[:5]))
 
 
 # ============================================================ render：校验
@@ -812,8 +937,16 @@ def describe_claim(ref, metrics):
             **({"上周来源": m.get("上周来源", "旧快照：见数据来源")} if view == "环比" else {})}
 
 
+def stable_facts(facts):
+    if "输入清单" not in facts:
+        return facts  # 兼容旧稿与已有预审编号
+    stable = {k: v for k, v in facts.items() if k not in ("生成时间", "准备文件")}
+    stable["数据来源"] = [{k: v for k, v in item.items() if k != "修改时间"}
+                        for item in facts["数据来源"]]
+    return stable
+
+
 def read_review(out_dir, facts, require_bound=False):
-    import hashlib
     p = os.path.join(out_dir, "结论.json")
     if not os.path.isfile(p):
         raise ConfigError(f"找不到 {p}，先运行 prepare")
@@ -865,9 +998,7 @@ def read_review(out_dir, facts, require_bound=False):
     if errs:
         raise ConfigError("结论.json 需要修改：\n  - " + "\n  - ".join(errs))
     # 绑定预审时的事实与措辞，不是原始文件签名、审批身份或审计签章。
-    canonical = json.dumps([facts, core, notes, focus], ensure_ascii=False, sort_keys=True,
-                           separators=(",", ":"), allow_nan=False).encode("utf-8")
-    ref = hashlib.sha256(canonical).hexdigest()[:16]
+    ref = state.digest([stable_facts(facts), core, notes, focus])[:16]
     return {"周次": facts["周次"], "预审编号": ref, "核心结论": core, "异常说明": notes,
             "下周关注": focus, "数据质量": facts["数据质量"],
             "人工文字说明": "自由文本仅检查数字范围，不核实指标归属、因果或行动建议。"}
@@ -880,7 +1011,7 @@ def load_conclusions(out_dir, facts):
 
 def prepared(a):
     week = norm_week(a.week) if a.week else default_week()
-    out_dir = os.path.join(a.dept_dir, "03_周报", week)
+    out_dir = report_dir(a.dept_dir, week)
     fp = os.path.join(out_dir, "facts.json")
     if not os.path.isfile(fp):
         raise ConfigError(f"{week} 还没有 prepare（找不到 {fp}）")
@@ -1154,38 +1285,104 @@ def render_deck(facts, core, notes, focus, out_dir, manual_lines=()):
     return path
 
 
+def convert_weekly(pptx):
+    office = os.path.join(os.path.dirname(HERE), "office2pdf.py")
+    stamp = os.path.join(os.path.dirname(HERE), "stamp_internal.py")
+    r = subprocess.run([sys.executable, office, str(pptx), "--keep"], capture_output=True, text=True)
+    pdf = Path(pptx).with_suffix(".pdf")
+    if r.returncode != 0 or not pdf.is_file():
+        raise ConfigError("转 PDF 失败；保留上次正式版：" + (r.stderr or r.stdout)[-400:])
+    if not os.path.isfile(stamp):
+        raise ConfigError("缺少内部标注工具；保留上次正式版")
+    stamped = subprocess.run([sys.executable, stamp, str(pdf)], capture_output=True, text=True)
+    if stamped.returncode or "跳过（缺 " in stamped.stdout or "[ok]" not in stamped.stdout:
+        raise ConfigError("内部标注未完成；保留上次正式版：" + (stamped.stderr or stamped.stdout)[-400:])
+    return pdf
+
+
 def cmd_render(a):
     out_dir, facts = prepared(a)
     review = read_review(out_dir, facts, a.require_bound)
-    if a.expect_review and a.expect_review != review["预审编号"]:
+    review_id = review["预审编号"]
+    if a.expect_review and a.expect_review != review_id:
         raise ConfigError("结论或事实已不同于指定预审版本，未生成文件。请重跑 review 后再交付。")
     core = [row["文本"] for row in review["核心结论"]]
     notes, focus = review["异常说明"], review["下周关注"]
     manual = [i for i, row in enumerate(review["核心结论"], 1) if row["依据"] == "人工文字"]
-    pptx = render_deck(facts, core, notes, focus, out_dir, manual_lines=manual)
     if manual:
         print("提示：核心结论含人工表述，数字归属和业务解释需另行核实。")
-    office = os.path.join(os.path.dirname(HERE), "office2pdf.py")
-    stamp = os.path.join(os.path.dirname(HERE), "stamp_internal.py")
     if a.no_pdf:
-        print(f"已生成 PPT（未转 PDF）：{pptx}")
+        if facts.get("准备文件"):
+            _, names, expected = prepared_assets(facts)
+            state.gather(out_dir, names, expected=expected)
+        pptx = render_deck(facts, core, notes, focus, out_dir, manual_lines=manual)
+        print(f"已生成 PPT 预览（未交付、未写历史）：{pptx}")
         return
-    r = subprocess.run([sys.executable, office, pptx], capture_output=True, text=True)
-    print(r.stdout.strip())
-    if r.returncode != 0:
-        raise ConfigError("转 PDF 失败：" + (r.stderr or r.stdout)[-400:])
-    pdf = os.path.splitext(pptx)[0] + ".pdf"
-    if not os.path.isfile(stamp):
-        raise ConfigError("缺少内部标注工具，PDF 尚未交付")
-    # 不递归改写本周目录里同事手工放入的其他附件。生成的工作簿、底稿已内置标注。
-    stamped = subprocess.run([sys.executable, stamp, pdf], capture_output=True, text=True)
-    if stamped.returncode or "跳过（缺 " in stamped.stdout:
-        raise ConfigError("内部标注未完成，PDF 尚未交付：" + (stamped.stderr or stamped.stdout)[-400:])
-    txt = subprocess.run(["pdftotext", "-layout", pdf, "-"], capture_output=True, text=True).stdout \
+
+    require_current(a, facts)
+    xlsx, assets, expected = prepared_assets(facts)
+    inputs = state.digest(facts["输入清单"])
+    revision = state.revision_dir(out_dir, review_id)
+    week = facts["周次"]
+    if revision.exists():
+        receipt = state.verify_revision(out_dir, week, review_id, expected_inputs=inputs)
+        print(f"复用已交付的同一版本：{review_id}")
+    else:
+        revision.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".交付-", dir=revision.parent) as tmp:
+            stage = Path(tmp) / "工作"
+            staged = Path(tmp) / "交付件"
+            stage.mkdir()
+            staged.mkdir()
+            state.gather(out_dir, assets, destination=stage, expected=expected)
+            pptx = render_deck(facts, core, notes, focus, stage, manual_lines=manual)
+            pdf = convert_weekly(pptx)
+            pptx = Path(pptx)
+            for item in (stage / xlsx, pptx, pdf):
+                os.replace(item, staged / item.name)
+            receipt = state.make_receipt(staged, facts, review_id,
+                                         {"报告": pdf.name, "数据": xlsx, "底稿": pptx.name})
+            state.atomic_json(staged / state.RECEIPT, receipt)
+            # 核对可能在较慢的 Office 转换期间完成的补表或结论修改。
+            _, latest = prepared(a)
+            if (latest.get("准备文件") != facts["准备文件"]
+                    or read_review(out_dir, latest, a.require_bound)["预审编号"] != review_id):
+                raise ConfigError("转换期间准备稿或结论有变，未交付。请重新 review")
+            require_current(a, facts)
+            try:
+                os.rename(staged, revision)
+            except OSError:
+                if not revision.exists():
+                    raise
+                # 并发同版本只能复用通过字节核对的正式文件，不能覆盖已有目录。
+                receipt = state.verify_revision(out_dir, week, review_id, expected_inputs=inputs)
+    by_role = {r["类型"]: r["文件"] for r in receipt["文件"]}
+    pdf = revision / by_role["报告"]
+    txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True, text=True).stdout \
         if shutil_which("pdftotext") else ""
     pages = txt.count("\f") or "?"
     print(f"完成：{pdf}（{pages} 页）")
-    print("交付给用户的只有这个 PDF；数据表 数据_*.xlsx 可作为附件。")
+    print(f"同版数据表：{revision / by_role['数据']}")
+    print(f"回执：{revision / state.RECEIPT}")
+    # 旧位置仍可用；版本目录才是一致性交付的权威入口。
+    try:
+        state.replace_copy(pdf, state.safe_child(out_dir, by_role["报告"]))
+        state.replace_copy(revision / by_role["底稿"], state.safe_child(out_dir, "底稿/" + by_role["底稿"]))
+        write_history(a.dept_dir, week, facts["指标"])
+    except (OSError, state.StateError) as exc:
+        print(f"提示：正式版保留完好，兼容副本或历史台账未更新：{exc}")
+
+
+def cmd_verify(a):
+    week = norm_week(a.week) if a.week else default_week()
+    out_dir = report_dir(a.dept_dir, week)
+    receipt = state.verify_revision(out_dir, week, a.review_id)
+    if a.json:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    else:
+        print(f"{week} / {a.review_id} · PDF、Excel 和底稿均与交付回执一致")
+        for f in receipt["文件"]:
+            print(f"  {f['类型']}：{f['文件']}")
 
 
 def shutil_which(x):
@@ -1278,15 +1475,17 @@ def cmd_draft(a):
 def main():
     ap = argparse.ArgumentParser(description="数字表格型周报的固定出数工具（可选）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "review", "render", "check"):
+    for name in ("prepare", "review", "reconcile", "render", "verify", "check"):
         p = sub.add_parser(name)
         p.add_argument("--dept-dir", required=True, help="部门文件夹，如 ~/资材")
         p.add_argument("--week", help="周次，如 2026-W38；不写按默认规则")
         p.add_argument("--config", help="配置文件路径（默认 05_模板/周报配置.json）")
         if name in ("review", "render"):
             p.add_argument("--require-bound", action="store_true", help="要求核心结论全部引用指标；不限制异常说明及下周关注")
-        if name == "review":
-            p.add_argument("--json", action="store_true", help="输出可读取的结论及其来源，不改文件")
+        if name in ("review", "reconcile", "verify"):
+            p.add_argument("--json", action="store_true", help="输出结构化结果，不改部门文件")
+        if name == "verify":
+            p.add_argument("--review-id", required=True, help="正式交付版的预审编号")
         if name == "prepare":
             p.add_argument("--reset", action="store_true", help="重新生成参考指标的 结论.json（会覆盖已写的结论）")
         if name == "render":
@@ -1301,8 +1500,9 @@ def main():
     a = ap.parse_args()
     a.dept_dir = os.path.abspath(os.path.expanduser(a.dept_dir))
     try:
-        {"prepare": cmd_prepare, "review": cmd_review, "render": cmd_render, "check": cmd_check, "draft": cmd_draft}[a.cmd](a)
-    except ConfigError as e:
+        {"prepare": cmd_prepare, "review": cmd_review, "reconcile": cmd_reconcile,
+         "render": cmd_render, "verify": cmd_verify, "check": cmd_check, "draft": cmd_draft}[a.cmd](a)
+    except (ConfigError, state.StateError, OSError) as e:
         print(f"【需要处理】{e}")
         sys.exit(2)
 
