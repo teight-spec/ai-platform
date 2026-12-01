@@ -161,11 +161,11 @@ def bar_compare(categories, series, title, unit, out, decimals=None, size=None):
     if horizontal:
         fig, ax = plt.subplots(figsize=size or (8, max(3.8, 0.5 * len(cats) + 1)))
         for i, name in enumerate(names):
-            vals = [v or 0 for v in _nums(series[name])]
+            vals = _nums(series[name])
             pos = idx[::-1] + (n - 1 - i) * w - 0.4 + w / 2
-            bs = ax.barh(pos, vals, height=w, color=colors[i], label=name)
+            bs = ax.barh(pos, [np.nan if v is None else v for v in vals], height=w, color=colors[i], label=name)
             for b, v in zip(bs, vals):
-                ax.annotate(fmt(v, decimals), (b.get_width(), b.get_y() + b.get_height() / 2), xytext=(3, 0),
+                ax.annotate(fmt(v, decimals), (0 if v is None else b.get_width(), b.get_y() + b.get_height() / 2), xytext=(3, 0),
                             textcoords="offset points", va="center", fontsize=7.5)
         ax.set_yticks(idx[::-1])
         ax.set_yticklabels(cats)
@@ -175,10 +175,10 @@ def bar_compare(categories, series, title, unit, out, decimals=None, size=None):
     else:
         fig, ax = plt.subplots(figsize=size or (8, 4.2))
         for i, name in enumerate(names):
-            vals = [v or 0 for v in _nums(series[name])]
-            bs = ax.bar(idx + i * w - 0.4 + w / 2, vals, width=w, color=colors[i], label=name)
+            vals = _nums(series[name])
+            bs = ax.bar(idx + i * w - 0.4 + w / 2, [np.nan if v is None else v for v in vals], width=w, color=colors[i], label=name)
             for b, v in zip(bs, vals):
-                ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 3),
+                ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, 0 if v is None else b.get_height()), xytext=(0, 3),
                             textcoords="offset points", ha="center", fontsize=7.5)
         ax.set_xticks(idx)
         ax.set_xticklabels(cats)

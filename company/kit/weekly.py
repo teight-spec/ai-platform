@@ -57,7 +57,10 @@ def week_range(week):
     m = re.fullmatch(r"(\d{4})-?W(\d{1,2})", week.strip().upper())
     if not m:
         raise ConfigError(f"周次格式不对：{week}（应为 2026-W38）")
-    mon = dt.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    try:
+        mon = dt.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 1)
+    except ValueError as exc:
+        raise ConfigError(f"无效的 ISO 周次：{week}") from exc
     return mon, mon + dt.timedelta(days=6)
 
 
@@ -124,11 +127,14 @@ def load_config(dept_dir, path=None):
         if not base:
             errs.append(f"分组对比「{g.get('名称')}」的指标「{g.get('指标')}」不存在")
         elif "公式" in base:
-            errs.append(f"分组对比「{g.get('名称')}」不能用公式指标，请用求和/计数类指标")
+            errs.append(f"分组对比「{g.get('名称')}」不能用公式指标，请用直接来自源表的指标")
+        if type(g.get("前N", 8)) is not int or g.get("前N", 8) < 1:
+            errs.append(f"分组对比「{g.get('名称')}」的前N必须是正整数")
         if not g.get("分组列"):
             errs.append(f"分组对比「{g.get('名称')}」缺少「分组列」")
     if errs:
         raise ConfigError("周报配置有问题：\n  - " + "\n  - ".join(errs))
+    calculation_order(cfg["指标"])
     cfg.setdefault("趋势周数", 8)
     cfg.setdefault("异常阈值", 0.2)
     cfg.setdefault("部门", os.path.basename(os.path.normpath(dept_dir)))
@@ -138,16 +144,30 @@ def load_config(dept_dir, path=None):
 def formula_names(expr):
     try:
         tree = ast.parse(expr, mode="eval")
-    except SyntaxError:
+    except (SyntaxError, TypeError, ValueError):
         raise ConfigError(f"公式写法不对：{expr}")
     out = []
     for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and (type(node.value) not in (int, float) or not math.isfinite(node.value)):
+            raise ConfigError(f"公式只接受有限数值常量：{expr}")
         if isinstance(node, ast.Name):
             out.append(node.id)
         elif not isinstance(node, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Load,
                                    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd)):
             raise ConfigError(f"公式只能用 + - * / 和括号：{expr}")
     return out
+
+
+def calculation_order(metrics):
+    """计算按依赖次序；对用户的展示仍保持配置中的次序。"""
+    from graphlib import CycleError, TopologicalSorter
+    by_name = {m["名称"]: m for m in metrics}
+    deps = {n: tuple(dict.fromkeys(formula_names(m["公式"]))) if "公式" in m else ()
+            for n, m in by_name.items()}
+    try:
+        return [by_name[n] for n in TopologicalSorter(deps).static_order()]
+    except CycleError as exc:
+        raise ConfigError("指标公式存在循环：" + " → ".join(exc.args[1])) from exc
 
 
 def eval_formula(expr, values):
@@ -177,8 +197,9 @@ def eval_formula(expr, values):
             return a / b
         raise ZeroDivisionError
     try:
-        return ev(ast.parse(expr, mode="eval"))
-    except ZeroDivisionError:
+        value = ev(ast.parse(expr, mode="eval"))
+        return value if math.isfinite(value) else None
+    except (ZeroDivisionError, OverflowError):
         return None
 
 
@@ -192,16 +213,13 @@ def find_files(dept_dir, pattern):
 
 def to_num(s):
     import pandas as pd
-    if s.dtype.kind in "if":
-        return s.astype(float), 0
-    t = s.astype(str).str.replace(",", "", regex=False).str.replace("，", "", regex=False).str.strip()
-    t = t.where(~t.isin(["", "nan", "None", "NaT", "-", "—"]))
-    num = pd.to_numeric(t, errors="coerce")
-    bad = int((num.isna() & t.notna()).sum())
-    return num, bad
+    # 空白、不可转换项和无穷大都不应参与有限数值的汇总。
+    t = s.astype("string").str.strip().str.replace(",", "", regex=False).str.replace("，", "", regex=False)
+    num = pd.to_numeric(t, errors="coerce").astype(float).replace([float("inf"), -float("inf")], float("nan"))
+    return num, int(num.isna().sum())
 
 
-def load_sources(cfg, dept_dir):
+def load_sources(cfg, dept_dir, allow_missing=False):
     import pandas as pd
     out, meta, issues = {}, [], []
     for name, src in cfg["数据源"].items():
@@ -209,13 +227,27 @@ def load_sources(cfg, dept_dir):
         if not pattern:
             raise ConfigError(f"数据源「{name}」缺少「文件」")
         files = find_files(dept_dir, pattern)
-        if not files:
-            raise ConfigError(f"数据源「{name}」找不到文件：{pattern}（相对于 {dept_dir}）")
         hdr = int(src.get("表头行", 1)) - 1
         sheet = src.get("sheet", 0)
         date_col = src.get("日期列")
         if not date_col:
             raise ConfigError(f"数据源「{name}」缺少「日期列」（周报要按日期分周）")
+        if not files:
+            msg = f"数据源「{name}」找不到文件：{pattern}"
+            if not allow_missing:
+                raise ConfigError(f"{msg}（相对于 {dept_dir}）")
+            # 源文件根本没到。只建立计算用的空结构，不为任何周声明有数据。
+            ms = [m for m in cfg["指标"] if m.get("数据源") == name]
+            names = {m["名称"] for m in ms}
+            cols = dict.fromkeys([date_col, "_文件", "_日期", "_周"] +
+                                 [m["列"] for m in ms if m.get("列")] +
+                                 [k for m in ms for k in (m.get("筛选") or {})] +
+                                 [g["分组列"] for g in (cfg.get("分组对比") or []) if g["指标"] in names])
+            out[name] = pd.DataFrame(columns=list(cols))
+            issues.append(msg + "；该源本期指标待核实")
+            meta.append({"数据源": name, "文件": f"未收到：{pattern}", "有效行数": 0,
+                         "日期范围": "无源文件", "修改时间": ""})
+            continue
         frames = []
         for f in files:
             ext = os.path.splitext(f)[1].lower()
@@ -297,11 +329,12 @@ def aggregate(df, m, label):
     if col not in df.columns:
         raise ConfigError(f"{label}：列「{col}」不存在。现有列：{'、'.join(c for c in df.columns if not c.startswith('_'))}")
     if how == "去重计数":
-        s = df[col].dropna().astype(str).str.strip()
-        return float(s[s != ""].nunique()), 0
+        s = df[col].astype("string").str.strip()
+        valid = s[s.notna() & (s != "")]
+        return (float(valid.nunique()) if len(valid) or df.empty else None), len(s) - len(valid)
     num, bad = to_num(df[col])
     if len(num.dropna()) == 0:
-        return (0.0 if how == "求和" else None), bad
+        return (0.0 if how == "求和" and df.empty else None), bad
     v = {"求和": num.sum, "平均": num.mean, "最大": num.max, "最小": num.min}[how]()
     return float(v), bad
 
@@ -325,8 +358,10 @@ def read_history(dept_dir):
         with open(p, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
                 try:
-                    h[(r["周次"], r["指标"])] = float(r["值"])
-                except (KeyError, ValueError):
+                    value = float(r["值"])
+                    if math.isfinite(value):
+                        h[(r["周次"], r["指标"])] = value
+                except (KeyError, TypeError, ValueError):
                     pass
     return h
 
@@ -351,7 +386,7 @@ def write_history(dept_dir, week, metrics):
 
 
 def compute(cfg, dept_dir, week):
-    sources, meta, issues = load_sources(cfg, dept_dir)
+    sources, meta, issues = load_sources(cfg, dept_dir, allow_missing=True)
     n = max(2, int(cfg["趋势周数"]))
     weeks = weeks_back(week, n)
     prev = weeks[-2]
@@ -372,11 +407,14 @@ def compute(cfg, dept_dir, week):
                               f"本周可能不完整")
 
     if all((df["_周"] == week).sum() == 0 for df in sources.values()):
-        last = max(max(df["_周"]) for df in sources.values() if len(df))
+        last = max((max(df["_周"]) for df in sources.values() if len(df)), default=None)
+        if last is None:
+            raise ConfigError(f"{week} 没有任何有效日期，请核对源文件的日期列及格式。")
         raise ConfigError(f"{week}（{mon} ~ {sun}）在所有数据源里都没有数据。请先把本周的文件放进 01_原始数据；"
                           f"现有数据最新到 {last}。")
     per_week = {}   # 指标名 -> {周: 值(已换算、按小数位取整)}
     raw_week = {}   # 指标名 -> {周: 未换算的原值}（公式指标用它算，避免取整误差）
+    origins = {}
     used_hist = []
     bad_nums = {}
     for m in cfg["指标"]:
@@ -384,31 +422,36 @@ def compute(cfg, dept_dir, week):
             continue
         name, src = m["名称"], m["数据源"]
         df = apply_filter(sources[src], m.get("筛选"), f"指标「{name}」")
-        vals, raws = {}, {}
+        vals, raws, provenance = {}, {}, {}
         for w in weeks:
             if w in coverage[src]:
                 v, bad = aggregate(df[df["_周"] == w], m, f"指标「{name}」")
                 if bad and w == week:
                     bad_nums[name] = bad
                 vals[w], raws[w] = scale(m, v), v
-            elif (w, name) in history:
+                provenance[w] = ("源表缺有效值" if v is None else "源表") + f"：{src}"
+            elif w != week and (w, name) in history:
+                provenance[w] = "历史台账"
                 vals[w] = history[(w, name)]
                 raws[w] = vals[w] * (m.get("换算") or 1)
                 used_hist.append(f"{name}·{w}")
             else:
                 vals[w] = raws[w] = None
-        per_week[name], raw_week[name] = vals, raws
-    for m in cfg["指标"]:
+                provenance[w] = f"该周无源数据：{src}"
+        per_week[name], raw_week[name], origins[name] = vals, raws, provenance
+    for m in calculation_order(cfg["指标"]):
         if "公式" not in m:
             continue
         refs = formula_names(m["公式"])
-        vals, raws = {}, {}
+        vals, raws, provenance = {}, {}, {}
         for w in weeks:
             v = eval_formula(m["公式"], {r: raw_week.get(r, {}).get(w) for r in refs})
             vals[w], raws[w] = scale(m, v), v
-        per_week[m["名称"]], raw_week[m["名称"]] = vals, raws
+            dep = [origins[r][w] for r in refs]
+            provenance[w] = "公式不可计算" if v is None else ("公式·含历史台账" if any("历史台账" in s for s in dep) else "公式")
+        per_week[m["名称"]], raw_week[m["名称"]], origins[m["名称"]] = vals, raws, provenance
     for name, bad in bad_nums.items():
-        issues.append(f"指标「{name}」本周有 {bad} 个值不是数字，已按空值处理（请核对原始数据）")
+        issues.append(f"指标「{name}」本周有 {bad} 个值缺失或无效，已排除（请核对原始数据）")
     if used_hist:
         issues.append("以下数值来自以往周报的历史记录（原始数据里已没有这些周）：" + "、".join(used_hist[:10])
                       + ("等" if len(used_hist) > 10 else ""))
@@ -423,8 +466,8 @@ def compute(cfg, dept_dir, week):
         rate = None if chg is None or not last else chg / abs(last)
         direction = m.get("方向", "越大越好")
         target = m.get("目标")
-        judge = "持平"
-        moved = (chg is not None and abs(chg) >= 0.0005) if m.get("显示") == "百分比" else (rate is not None and abs(rate) >= 0.005)
+        judge = "不可比较" if chg is None else "持平"
+        moved = (chg is not None and abs(chg) >= 0.0005) if m.get("显示") == "百分比" else (chg is not None and (chg != 0 if last == 0 else abs(rate) >= 0.005))
         if moved:
             up = chg > 0
             judge = ("好转" if up else "变差") if direction == "越大越好" else \
@@ -435,6 +478,7 @@ def compute(cfg, dept_dir, week):
         item = {"名称": name, "单位": m.get("单位", ""), "显示": m.get("显示", "数值"), "小数": int(m.get("小数", 2)),
                 "方向": direction, "本周": cur, "上周": last, "变化": None if chg is None else round(chg, 6),
                 "变化率": None if rate is None else round(rate, 6), "目标": target, "达标": hit, "判定": judge,
+                "本周来源": origins[name][week], "上周来源": origins[name][prev],
                 "口径": describe(m), "出图": m.get("出图", True), "趋势": {"周": weeks, "值": [per_week[name][w] for w in weeks]}}
         metrics.append(item)
         if item["显示"] == "百分比":
@@ -456,24 +500,27 @@ def compute(cfg, dept_dir, week):
         col = g["分组列"]
         if col not in df.columns:
             raise ConfigError(f"分组对比「{g.get('名称')}」的分组列「{col}」不存在")
-        rows = []
-        keys = df[df["_周"].isin([week, prev])][col].fillna("（空）").astype(str).str.strip().unique()
-        for k in keys:
-            sub = df[df[col].fillna("（空）").astype(str).str.strip() == k]
-            c = scale(m, aggregate(sub[sub["_周"] == week], m, "分组")[0])
-            p = scale(m, aggregate(sub[sub["_周"] == prev], m, "分组")[0])
+        period_rows = df.loc[df["_周"].isin([week, prev])]
+        labels = period_rows[col].astype("string").str.strip().replace("", "（空）").fillna("（空）")
+
+        def by_group(key, subset):
+            def value(w):
+                if w not in coverage[m["数据源"]]:
+                    return None
+                return scale(m, aggregate(subset[subset["_周"] == w], m, "分组")[0])
+            c, p = value(week), value(prev)
             d = None if c is None or p is None else round(c - p, 6)
-            rows.append({"项": k, "本周": c, "上周": p, "变化": d,
-                         "变化率": None if d is None or not p else round(d / abs(p), 6)})
-        rows.sort(key=lambda r: -(r["本周"] or 0))
+            return {"项": key, "本周": c, "上周": p, "变化": d,
+                    "变化率": None if d is None or not p else round(d / abs(p), 6)}
+
+        rows = [by_group(key, rows) for key, rows in period_rows.groupby(labels, sort=False)]
+        rows.sort(key=lambda r: (r["本周"] is None, -(r["本周"] or 0), r["项"]))
         top = int(g.get("前N", 8))
         shown, rest = rows[:top], rows[top:]
         other = None
         if rest:
-            other = {"项": f"其他（{len(rest)} 项）", "本周": round(sum(r["本周"] or 0 for r in rest), 6),
-                     "上周": round(sum(r["上周"] or 0 for r in rest), 6)}
-            other["变化"] = round(other["本周"] - other["上周"], 6)
-            other["变化率"] = None if not other["上周"] else round(other["变化"] / abs(other["上周"]), 6)
+            excluded = {r["项"] for r in rest}
+            other = by_group(f"其他（{len(rest)} 项）", period_rows[labels.isin(excluded)])
         movers = sorted([r for r in rows if r["变化"] is not None], key=lambda r: -abs(r["变化"]))[:3]
         groups.append({"名称": g.get("名称") or f"按{col}的{m['名称']}", "分组列": col, "指标": m["名称"],
                        "单位": m.get("单位", ""), "小数": int(m.get("小数", 2)), "显示": m.get("显示", "数值"),
@@ -519,7 +566,13 @@ def show_change(item):
     """较上周变化：百分比类指标用「个百分点」，其余用变化率"""
     if item.get("显示") == "百分比":
         return "—" if item.get("变化") is None else f"{item['变化'] * 100:+.1f}个百分点"
+    if item.get("上周") == 0 and item.get("变化") not in (0, None):
+        return show(item, item["变化"], signed=True)  # 零基数不能计算增长率
     return show_rate(item.get("变化率"))
+
+
+def target_status(m):
+    return "" if m["目标"] is None else {True: "达标", False: "未达标", None: "待核实"}[m["达标"]]
 
 
 # ============================================================ prepare 输出
@@ -549,8 +602,8 @@ def make_charts(facts, out_dir):
         k = 100 if pctmode else 1
         p = os.path.join(img, f"分组_{i:02d}.png")
         bar_compare([r["项"] for r in rows],
-                    {f"上周 {facts['上周'].split('-')[1]}": [(r["上周"] or 0) * k for r in rows],
-                     f"本周 {facts['周次'].split('-')[1]}": [(r["本周"] or 0) * k for r in rows]},
+                    {f"上周 {facts['上周'].split('-')[1]}": [None if r["上周"] is None else r["上周"] * k for r in rows],
+                     f"本周 {facts['周次'].split('-')[1]}": [None if r["本周"] is None else r["本周"] * k for r in rows]},
                     f"{g['名称']} · 本周 vs 上周", "%" if pctmode else g["单位"], p,
                     decimals=1 if pctmode else g["小数"], size=(8.6, 4.4))
         paths["分组"][g["名称"]] = os.path.relpath(p, out_dir)
@@ -568,8 +621,8 @@ def write_workbook(facts, out_dir):
                              "变化(个百分点)": (None if m["变化"] is None else round(m["变化"] * 100, 2)) if m["显示"] == "百分比" else None,
                              "判定": m["判定"],
                              "目标": None if m["目标"] is None else (m["目标"] * 100 if m["显示"] == "百分比" else m["目标"]),
-                             "是否达标": {True: "达标", False: "未达标", None: ""}[m["达标"]],
-                             "口径": m["口径"]} for m in ms])
+                             "是否达标": target_status(m),
+                             "本周来源": m["本周来源"], "上周来源": m["上周来源"], "口径": m["口径"]} for m in ms])
     weeks = ms[0]["趋势"]["周"] if ms else []
     trend = pd.DataFrame([{"指标": m["名称"], **{w: v for w, v in zip(m["趋势"]["周"], m["趋势"]["值"])}} for m in ms],
                          columns=["指标"] + weeks)
@@ -594,8 +647,9 @@ def write_facts_md(facts, out_dir):
          "", "写结论只能用本文件里的数字；数字照抄（含单位），不要自己换算或估算。",
          "百分比类指标的变化用「个百分点」表示。", "", "## 指标（本周 / 上周 / 较上周 / 判定）"]
     for m in facts["指标"]:
-        t = f"，目标 {show(m, m['目标'])}（{'达标' if m['达标'] else '未达标'}）" if m["目标"] is not None else ""
-        L.append(f"- {m['名称']}：{show(m, m['本周'])} / {show(m, m['上周'])} / {show_change(m)} / {m['判定']}{t}")
+        t = f"，目标 {show(m, m['目标'])}（{target_status(m)}）" if m["目标"] is not None else ""
+        L.append(f"- {m['名称']}：{show(m, m['本周'])} / {show(m, m['上周'])} / {show_change(m)} / {m['判定']}{t}"
+                 f"；本周来源 {m['本周来源']}；上周来源 {m['上周来源']}")
     L.append("\n## 近期趋势")
     for m in facts["指标"]:
         L.append(f"- {m['名称']}：" + "，".join(f"{w.split('-')[1]} {show(m, v)}" for w, v in zip(m["趋势"]["周"], m["趋势"]["值"])))
@@ -909,12 +963,12 @@ def render_deck(facts, core, notes, focus, out_dir):
             val = show(m, m["本周"])
             _text(s, x + 0.15, y0 + 0.6, w - 0.3, 0.8, val, size=26 if len(val) <= 9 else 20, bold=True)
             col = GREEN if m["判定"] == "好转" else ORANGE if m["判定"] == "变差" else GRAY
-            arrow = "▲" if (m["变化"] or 0) > 0 else "▼" if (m["变化"] or 0) < 0 else "■"
+            arrow = "" if m["变化"] is None else "▲" if m["变化"] > 0 else "▼" if m["变化"] < 0 else "■"
             _text(s, x + 0.15, y0 + 1.45, w - 0.3, 0.4, f"较上周 {arrow} {show_change(m)}", size=13, bold=True, color=col)
             _text(s, x + 0.15, y0 + 1.85, w - 0.3, 0.35, f"上周 {show(m, m['上周'])}", size=11, color=GRAY)
             if m["目标"] is not None:
-                _text(s, x + 0.15, y0 + 2.2, w - 0.3, 0.35, f"目标 {show(m, m['目标'])}　{'达标' if m['达标'] else '未达标'}",
-                      size=11, color=GREEN if m["达标"] else ORANGE)
+                _text(s, x + 0.15, y0 + 2.2, w - 0.3, 0.35, f"目标 {show(m, m['目标'])}　{target_status(m)}",
+                      size=11, color=GRAY if m["达标"] is None else GREEN if m["达标"] else ORANGE)
 
     # 3 趋势（每页 2 张）
     trend = [(n, p) for n, p in f["图表"]["趋势"].items()]
