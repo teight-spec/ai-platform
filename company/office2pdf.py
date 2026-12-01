@@ -37,6 +37,17 @@ def convert(src, outdir, keep, timeout=180):
     profile = tempfile.mkdtemp(prefix="lo_profile_", dir="/tmp")
     work = tempfile.mkdtemp(prefix="lo_out_", dir="/tmp")
     try:
+        # 同一份开源字体在部门容器和无中文字体的独立电脑都可用。只注入本次
+        # 临时 LibreOffice 配置；不安装系统字体、不读取部门目录中的字体。
+        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "wqy-zenhei.ttc")
+        if os.path.isfile(bundled):
+            font_dir = os.path.join(profile, "user", "fonts")
+            os.makedirs(font_dir, exist_ok=True)
+            linked = os.path.join(font_dir, "wqy-zenhei.ttc")
+            try:
+                os.symlink(bundled, linked)
+            except OSError:  # 例如不允许普通用户创建符号链接的系统
+                shutil.copyfile(bundled, linked)
         cmd = ["soffice", f"-env:UserInstallation=file://{profile}", "--headless",
                "--norestore", "--convert-to", "pdf", "--outdir", work, src]
         try:

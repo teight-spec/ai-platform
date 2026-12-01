@@ -161,6 +161,9 @@ class Delivery(unittest.TestCase):
             report = next(out.glob("*.pdf"))
             pdf = PdfReader(str(report))
             self.assertGreaterEqual(len(pdf.pages),7)
+            # PDF 文本可抽取并不等于中文真的可见：无字体时会导出方框。
+            page_fonts = pdf.pages[1]["/Resources"]["/Font"].get_object()
+            self.assertTrue(any("WenQuanYi" in str(f.get_object().get("/BaseFont")) for f in page_fonts.values()))
             pages = subprocess.check_output(["pdftotext","-layout",str(report),"-"],text=True).split("\f")
             self.assertIn("145", pages[1])
             self.assertIn("80", pages[1])
@@ -171,4 +174,3 @@ class Delivery(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

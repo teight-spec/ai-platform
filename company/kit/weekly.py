@@ -918,7 +918,7 @@ def cmd_review(a):
 
 
 # ============================================================ render：PPT
-def _font(run, size=None, bold=None, color=None, name="Microsoft YaHei"):
+def _font(run, size=None, bold=None, color=None, name="WenQuanYi Zen Hei"):
     from pptx.dml.color import RGBColor
     from pptx.oxml.ns import qn
     f = run.font

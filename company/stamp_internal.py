@@ -200,7 +200,8 @@ def stamp_pdf(path, mark, dry=False):
     import io
     fontname = "Helvetica"
     # 优先嵌入文泉驿（任何阅读器都能显示）；没有再用 STSong-Light（不嵌入，部分阅读器显示不出）
-    for ttf in ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    for ttf in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "wqy-zenhei.ttc"),
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
                 "/usr/local/share/fonts/company/wqy-zenhei.ttc"):
         if os.path.isfile(ttf):
             try:
