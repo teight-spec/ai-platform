@@ -4,7 +4,7 @@
 weekly.py —— 数字表格型周报的固定出数工具（可选）
 
 原则：数字、图表、PPT 版式全部由本脚本按配置固定生成；AI 只负责写「结论」这几句话，
-      并且结论里出现的数字必须能在本周数据里找到（render 时自动校验），保证准确、可追溯。
+      指标引用由事实快照生成。自由文本只能做数字范围检查，原因由业务确认。
 
 一次性准备（每个部门做一次）：
     python3 /opt/company/kit/weekly.py draft  --dept-dir ~/资材 --file 01_原始数据/出入库.xlsx
@@ -17,7 +17,7 @@ weekly.py —— 数字表格型周报的固定出数工具（可选）
         → 03_周报/2026-W38/：数据.xlsx、图表、facts.md（给 AI 看的数字摘要）、结论.json（待填）
     ② AI 读 facts.md，只改写 结论.json（核心结论 1~3 条、异常说明、下周关注）
     ③ python3 /opt/company/kit/weekly.py render  --dept-dir ~/资材 --week 2026-W38
-        → 校验结论里的数字 → 生成 PPT → 转 PDF（PPT 移到「底稿」）→ 加内部标注
+        → 用 review 可预审；加 --expect-review <编号> 锁定该版本 → 生成 PPT → 转 PDF（PPT 移到「底稿」）→ 加内部标注
         → 交付：03_周报/2026-W38/周报_<部门>_2026-W38.pdf
 
 不写 --week 时：周五、周六、周日默认本周，周一到周四默认上周。
@@ -665,9 +665,9 @@ def write_facts_md(facts, out_dir):
     L += [f"- {x}" for x in facts["数据质量"]] or ["- 未发现问题"]
     L.append("\n## 数据来源")
     L += [f"- {s['数据源']}：{s['文件']}，{s['有效行数']} 行，{s['日期范围']}" for s in facts["数据来源"]]
-    L += ["", "## 下一步", "编辑同目录的 结论.json：", "- 核心结论：1~3 条，每条一句话（不超过 40 字），先说结果再说原因；",
+    L += ["", "## 下一步", "编辑同目录的 结论.json：", "- 核心结论：保留或替换 1~3 个指标引用，比较方式为 本周、环比 或 目标。程序从当前事实快照组成句子，不用抄数字；旧的自由文本仅校验数字范围，不证明归属。",
           "- 异常说明：上面每个异常指标写一句原因推测，不确定就写「原因待确认」；",
-          "- 下周关注：不超过 3 条。", "改完运行 render。"]
+          "- 下周关注：不超过 3 条。", "改完运行 review；需要锁定预审内容时用 render --expect-review <预审编号>。"]
     p = os.path.join(out_dir, "facts.md")
     with open(p, "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
@@ -688,7 +688,7 @@ def cmd_prepare(a):
         json.dump(cfg, f, ensure_ascii=False, indent=1)
     concl = os.path.join(out_dir, "结论.json")
     if not os.path.exists(concl) or a.reset:
-        tpl = {"核心结论": ["", "", ""],
+        tpl = {"核心结论": suggested_claims(facts),
                "异常说明": {x["指标"]: "原因待确认" for x in facts["异常"]},
                "下周关注": [""]}
         with open(concl, "w", encoding="utf-8") as f:
@@ -699,7 +699,7 @@ def cmd_prepare(a):
     print(f"输出目录：{out_dir}")
     print(f"  数据表：{os.path.basename(xlsx)}；图表 {len(facts['图表']['趋势']) + len(facts['图表']['分组'])} 张")
     print(f"  异常 {len(facts['异常'])} 项；数据质量提示 {len(facts['数据质量'])} 项")
-    print(f"下一步：读 {md}，然后改写 {concl}，再运行 render。")
+    print(f"下一步：读 {md}，然后改写 {concl}，用 review 查看结论，再运行 render。")
 
 
 # ============================================================ render：校验
@@ -770,7 +770,48 @@ def check_numbers(texts, facts):
     return bad
 
 
-def load_conclusions(out_dir, facts):
+def suggested_claims(facts):
+    """按关注指标选取，不把这些默认观察误写成自动推断的业务原因。"""
+    ms = {m["名称"]: m for m in facts["指标"]}
+    priority = list(dict.fromkeys(list(facts["关注指标"]) + list(ms)))
+    return [{"指标": n, "比较": "环比" if ms[n]["上周"] is not None else "本周"}
+            for n in priority if n in ms][:3]
+
+
+def describe_claim(ref, metrics):
+    if set(ref) != {"指标", "比较"}:
+        raise ConfigError("指标引用仅含「指标」与「比较」两个字段；原因请写在异常说明")
+    name, view = ref["指标"], ref["比较"]
+    if not isinstance(name, str) or name not in metrics:
+        raise ConfigError(f"找不到引用的指标「{name}」，请对照 facts.md")
+    if view not in ("本周", "环比", "目标"):
+        raise ConfigError(f"「{name}」的比较方式应为 本周 / 环比 / 目标")
+    m = metrics[name]
+    cur, prev, target = m["本周"], m["上周"], m["目标"]
+    if view == "目标" and target is None:
+        raise ConfigError(f"「{name}」尚未配置目标，请改选本周或环比")
+    if cur is None:
+        statement = f"{name}本周缺数" + ("，达标情况待核实" if view == "目标" else "，暂不可比较" if view == "环比" else "")
+    else:
+        statement = f"{name}本周 {show(m, cur)}"
+        if view == "环比":
+            if prev is None:
+                statement += "；上周缺数，不可比较"
+            elif m["显示"] == "百分比":
+                statement += f"；较上周 {show_change(m)}"
+            elif prev == 0:
+                statement += f"；上周为零，变化 {show(m, m['变化'], signed=True)}（不计算增长率）"
+            else:
+                statement += f"；上周 {show(m, prev)}，环比 {show_rate(m['变化率'])}"
+        elif view == "目标":
+            statement += f"；目标 {show(m, target)}，{target_status(m)}"
+    return {"文本": statement, "依据": "指标引用", "指标": name, "比较": view,
+            "本周来源": m.get("本周来源", "旧快照：见数据来源"),
+            **({"上周来源": m.get("上周来源", "旧快照：见数据来源")} if view == "环比" else {})}
+
+
+def read_review(out_dir, facts):
+    import hashlib
     p = os.path.join(out_dir, "结论.json")
     if not os.path.isfile(p):
         raise ConfigError(f"找不到 {p}，先运行 prepare")
@@ -779,26 +820,87 @@ def load_conclusions(out_dir, facts):
             c = json.load(f)
     except json.JSONDecodeError as e:
         raise ConfigError(f"结论.json 不是合法 JSON（第 {e.lineno} 行）：{e.msg}")
-    core = [x.strip() for x in c.get("核心结论") or [] if isinstance(x, str) and x.strip()]
-    focus = [x.strip() for x in c.get("下周关注") or [] if isinstance(x, str) and x.strip()]
-    notes = {k: str(v).strip() for k, v in (c.get("异常说明") or {}).items()}
-    errs = []
+    if not isinstance(c, dict):
+        raise ConfigError("结论.json 须为含「核心结论」的对象")
+    raw = c.get("核心结论")
+    raw_focus, raw_notes = c.get("下周关注", []), c.get("异常说明", {})
+    if not isinstance(raw, list) or not isinstance(raw_focus, list) or not isinstance(raw_notes, dict):
+        raise ConfigError("核心结论和下周关注应为列表；异常说明应为指标到文字的对象")
+    if any(not isinstance(s, str) for s in raw_focus + list(raw_notes.values())):
+        raise ConfigError("下周关注和异常说明只接受文字")
+    focus = [s.strip() for s in raw_focus if s.strip()]
+    notes = {k: v.strip() for k, v in raw_notes.items()}
+    for a in facts["异常"]:
+        notes[a["指标"]] = notes.get(a["指标"]) or "原因待确认"
+    core, errs = [], []
+    ms = {m["名称"]: m for m in facts["指标"]}
+    for i, x in enumerate(raw, 1):
+        if isinstance(x, dict):
+            try:
+                core.append(describe_claim(x, ms))
+            except ConfigError as exc:
+                errs.append(f"核心结论第 {i} 条：{exc}")
+        elif isinstance(x, str):
+            s = x.strip()
+            if not s:
+                continue
+            if len(s) > 60:
+                errs.append(f"核心结论太长（{len(s)} 字，限 60）：{s[:30]}…")
+            core.append({"文本": s, "依据": "人工文字"})
+        else:
+            errs.append(f"核心结论第 {i} 条应为指标引用或文字")
     if not 1 <= len(core) <= 3:
         errs.append(f"「核心结论」要写 1~3 条，现在是 {len(core)} 条")
-    for x in core:
-        if len(x) > 60:
-            errs.append(f"核心结论太长（{len(x)} 字，限 60）：{x[:30]}…")
     if len(focus) > 3:
         errs.append("「下周关注」不超过 3 条")
-    names = {a["指标"] for a in facts["异常"]}
-    for n in names - set(notes):
-        notes[n] = "原因待确认"
-    bad = check_numbers(core + focus + list(notes.values()), facts)
-    for raw, t in bad:
-        errs.append(f"数字「{raw}」在本周数据里找不到（出自：{t[:40]}）——请照抄 facts.md 里的数字")
+    prose = [v["文本"] for v in core if v["依据"] == "人工文字"] + focus + list(notes.values())
+    for number, text in check_numbers(prose, facts):
+        errs.append(f"数字「{number}」在本周数据里找不到（出自：{text[:40]}）——请照抄 facts.md 里的数字")
     if errs:
         raise ConfigError("结论.json 需要修改：\n  - " + "\n  - ".join(errs))
-    return core, notes, focus
+    # 绑定预审时的事实与措辞，不是原始文件签名、审批身份或审计签章。
+    canonical = json.dumps([facts, core, notes, focus], ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ref = hashlib.sha256(canonical).hexdigest()[:16]
+    return {"周次": facts["周次"], "预审编号": ref, "核心结论": core, "异常说明": notes,
+            "下周关注": focus, "数据质量": facts["数据质量"],
+            "人工文字说明": "自由文本仅检查数字范围，不核实指标归属、因果或行动建议。"}
+
+
+def load_conclusions(out_dir, facts):
+    review = read_review(out_dir, facts)
+    return [v["文本"] for v in review["核心结论"]], review["异常说明"], review["下周关注"]
+
+
+def prepared(a):
+    week = norm_week(a.week) if a.week else default_week()
+    out_dir = os.path.join(a.dept_dir, "03_周报", week)
+    fp = os.path.join(out_dir, "facts.json")
+    if not os.path.isfile(fp):
+        raise ConfigError(f"{week} 还没有 prepare（找不到 {fp}）")
+    with open(fp, encoding="utf-8") as f:
+        return out_dir, json.load(f)
+
+
+def cmd_review(a):
+    out_dir, facts = prepared(a)
+    review = read_review(out_dir, facts)
+    if a.json:
+        print(json.dumps(review, ensure_ascii=False, indent=2))
+        return
+    print(f"{review['周次']} · 结论预审 {review['预审编号']}")
+    for i, row in enumerate(review["核心结论"], 1):
+        print(f"{i}. [{row['依据']}] {row['文本']}")
+        if "本周来源" in row:
+            print("   " + "；".join(f"{k} {row[k]}" for k in ("本周来源", "上周来源") if k in row))
+    print(review["人工文字说明"])
+    for n, reason in review["异常说明"].items():
+        print(f"  异常·{n}：{reason}")
+    for action in review["下周关注"]:
+        print(f"  下周：{action}")
+    for issue in review["数据质量"]:
+        print(f"  待核对：{issue}")
+
 
 
 # ============================================================ render：PPT
@@ -1037,14 +1139,12 @@ def render_deck(facts, core, notes, focus, out_dir):
 
 
 def cmd_render(a):
-    week = norm_week(a.week) if a.week else default_week()
-    out_dir = os.path.join(a.dept_dir, "03_周报", week)
-    fp = os.path.join(out_dir, "facts.json")
-    if not os.path.isfile(fp):
-        raise ConfigError(f"{week} 还没有 prepare（找不到 {fp}）")
-    with open(fp, encoding="utf-8") as f:
-        facts = json.load(f)
-    core, notes, focus = load_conclusions(out_dir, facts)
+    out_dir, facts = prepared(a)
+    review = read_review(out_dir, facts)
+    if a.expect_review and a.expect_review != review["预审编号"]:
+        raise ConfigError("结论或事实已不同于指定预审版本，未生成文件。请重跑 review 后再交付。")
+    core = [row["文本"] for row in review["核心结论"]]
+    notes, focus = review["异常说明"], review["下周关注"]
     pptx = render_deck(facts, core, notes, focus, out_dir)
     office = os.path.join(os.path.dirname(HERE), "office2pdf.py")
     stamp = os.path.join(os.path.dirname(HERE), "stamp_internal.py")
@@ -1056,8 +1156,12 @@ def cmd_render(a):
     if r.returncode != 0:
         raise ConfigError("转 PDF 失败：" + (r.stderr or r.stdout)[-400:])
     pdf = os.path.splitext(pptx)[0] + ".pdf"
-    if os.path.isfile(stamp):
-        subprocess.run([sys.executable, stamp, out_dir, "-r"], capture_output=True, text=True)
+    if not os.path.isfile(stamp):
+        raise ConfigError("缺少内部标注工具，PDF 尚未交付")
+    # 不递归改写本周目录里同事手工放入的其他附件。生成的工作簿、底稿已内置标注。
+    stamped = subprocess.run([sys.executable, stamp, pdf], capture_output=True, text=True)
+    if stamped.returncode or "跳过（缺 " in stamped.stdout:
+        raise ConfigError("内部标注未完成，PDF 尚未交付：" + (stamped.stderr or stamped.stdout)[-400:])
     txt = subprocess.run(["pdftotext", "-layout", pdf, "-"], capture_output=True, text=True).stdout \
         if shutil_which("pdftotext") else ""
     pages = txt.count("\f") or "?"
@@ -1155,14 +1259,17 @@ def cmd_draft(a):
 def main():
     ap = argparse.ArgumentParser(description="数字表格型周报的固定出数工具（可选）")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("prepare", "render", "check"):
+    for name in ("prepare", "review", "render", "check"):
         p = sub.add_parser(name)
         p.add_argument("--dept-dir", required=True, help="部门文件夹，如 ~/资材")
         p.add_argument("--week", help="周次，如 2026-W38；不写按默认规则")
         p.add_argument("--config", help="配置文件路径（默认 05_模板/周报配置.json）")
+        if name == "review":
+            p.add_argument("--json", action="store_true", help="输出可读取的结论及其来源，不改文件")
         if name == "prepare":
-            p.add_argument("--reset", action="store_true", help="重新生成空白 结论.json（会覆盖已写的结论）")
+            p.add_argument("--reset", action="store_true", help="重新生成参考指标的 结论.json（会覆盖已写的结论）")
         if name == "render":
+            p.add_argument("--expect-review", help="可选：只交付与此预审编号相同的快照和结论")
             p.add_argument("--no-pdf", action="store_true", help="只生成 PPT，不转 PDF（调试用）")
     p = sub.add_parser("draft")
     p.add_argument("--dept-dir", required=True)
@@ -1173,7 +1280,7 @@ def main():
     a = ap.parse_args()
     a.dept_dir = os.path.abspath(os.path.expanduser(a.dept_dir))
     try:
-        {"prepare": cmd_prepare, "render": cmd_render, "check": cmd_check, "draft": cmd_draft}[a.cmd](a)
+        {"prepare": cmd_prepare, "review": cmd_review, "render": cmd_render, "check": cmd_check, "draft": cmd_draft}[a.cmd](a)
     except ConfigError as e:
         print(f"【需要处理】{e}")
         sys.exit(2)
