@@ -4,6 +4,8 @@ author: AI 平台管理员
 version: 1.2.0
 description: 每次对话前，在回复上方显示「本部门本月已用 ¥x / ¥y · 本对话 ¥a / ¥b」；额度用完时直接提示，不再调用模型；对话太长时提示新开对话。
 """
+import math
+
 from pydantic import BaseModel, Field
 import httpx
 
@@ -44,7 +46,16 @@ class Filter:
         try:
             async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
                 r = await client.get(f"{self.valves.gate_url.rstrip('/')}/api/spend", params={"dept": dept, "chat_id": chat_id})
+                r.raise_for_status()
                 s = r.json()
+            if not isinstance(s, dict) or not isinstance(s.get("name"), str):
+                return body
+            required = ("spent", "limit", "pct")
+            numbers = [s.get(k) for k in required] + [s[k] for k in ("chat_limit", "chat_spent") if k in s]
+            if not all(type(value) in (int, float) and math.isfinite(value) for value in numbers):
+                return body
+            if s.get("chat_hint") and not isinstance(s["chat_hint"], str):
+                return body
         except Exception:
             return body  # 查不到额度时不影响正常使用，费用闸门仍会兜底拦截
         if s.get("blocked"):

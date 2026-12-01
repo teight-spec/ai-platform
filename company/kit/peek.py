@@ -35,19 +35,20 @@ def nf(v):
     return f"{v:,.0f}" if abs(v) >= 1000 else f"{v:,.4g}"
 
 
-def read_any(path, sheet, header):
+def read_any(path, sheet, header, nrows=None):
     import pandas as pd
     ext = os.path.splitext(path)[1].lower()
     hdr = None if header == 0 else header - 1
     if ext in (".csv", ".txt"):
         for enc in ("utf-8-sig", "gbk", "gb18030"):
             try:
-                return {"(CSV)": pd.read_csv(path, header=hdr, encoding=enc, dtype=object)}, enc
+                return {"(CSV)": pd.read_csv(path, header=hdr, encoding=enc, dtype=object, nrows=nrows)}, enc
             except UnicodeDecodeError:
                 continue
         raise SystemExit("CSV 编码识别失败（试过 utf-8 / gbk / gb18030）")
     engine = "xlrd" if ext == ".xls" else None
-    data = pd.read_excel(path, sheet_name=sheet if sheet is not None else None, header=hdr, dtype=object, engine=engine)
+    data = pd.read_excel(path, sheet_name=sheet if sheet is not None else None, header=hdr, dtype=object,
+                         engine=engine, nrows=nrows)
     if not isinstance(data, dict):
         data = {sheet: data}
     return data, None
@@ -121,9 +122,11 @@ def main():
         issues = []
         unnamed = [c for c in df.columns if str(c).startswith("Unnamed")]
         if a.header and len(unnamed) >= max(2, df.shape[1] // 2):
-            raw, _ = read_any(a.file, name if name != "(CSV)" else None, 0)
-            g = guess_header(list(raw.values())[0])
-            issues.append(f"表头可能不在第 {a.header} 行（{len(unnamed)} 列没有列名），疑似在第 {g} 行 → 加 --header {g} 再看")
+            raw, _ = read_any(a.file, name if name != "(CSV)" else None, 0, nrows=10)
+            first_df = next(iter(raw.values()), None)
+            if first_df is not None and len(first_df):
+                g = guess_header(first_df)
+                issues.append(f"表头可能不在第 {a.header} 行（{len(unnamed)} 列没有列名），疑似在第 {g} 行 → 加 --header {g} 再看")
         elif unnamed:
             issues.append(f"{len(unnamed)} 列没有列名（可能是合并单元格或备注列）：{', '.join(map(str, unnamed[:5]))}")
         dup = int(df.duplicated().sum())
@@ -131,8 +134,8 @@ def main():
             issues.append(f"完全重复的行 {dup} 行（是否去重要问用户）")
         cols = list(df.columns)[:MAX_COLS]
         print(f"{'列名':<16}{'类型':<12}{'空值':>6}{'不同值':>8}  说明")
-        for c in cols:
-            p = col_profile(df[c])
+        for j, c in enumerate(cols):
+            p = col_profile(df.iloc[:, j])
             extra = p.get("范围") or p.get("常见值") or ""
             for k in ("非数字", "无法识别"):
                 if k in p:
@@ -144,11 +147,11 @@ def main():
             print(f"……还有 {df.shape[1] - MAX_COLS} 列未显示")
         n = max(1, min(a.rows, 20))
         print(f"\n前 {n} 行样例：")
-        sample = df.head(n)[cols[:12]].copy()
+        sample = df.iloc[:n, :min(len(cols), 12)].copy()
         sample = sample.apply(lambda s: s.map(lambda v: "" if pd.isna(v) else cut(v, 14)))
         print(sample.to_string(index=False))
         if len(cols) > 12:
-            print(f"（样例只显示前 12 列）")
+            print("（样例只显示前 12 列）")
         if issues:
             print("\n可能的问题：")
             for i in issues:

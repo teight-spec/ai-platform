@@ -124,7 +124,10 @@ def _notes_path(root):
 
 def _load_notes(root):
     p = _notes_path(root)
-    return open(p, encoding="utf-8").read() if os.path.isfile(p) else None
+    if not os.path.isfile(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return f.read()
 
 
 def _save_notes(root, text):
@@ -282,13 +285,15 @@ def recipes(root):
         if n.startswith(".") or not os.path.isfile(os.path.join(d, "script.py")) or not os.path.isfile(os.path.join(d, "SKILL.md")):
             continue
         meta = {"name": n, "dir": d, "desc": "", "checked": ""}
-        m = re.search(r"^description:\s*(.+)$", open(os.path.join(d, "SKILL.md"), encoding="utf-8").read(), re.M)
+        with open(os.path.join(d, "SKILL.md"), encoding="utf-8") as f:
+            m = re.search(r"^description:\s*(.+)$", f.read(), re.M)
         if m:
             meta["desc"] = m.group(1).strip()
         acc = os.path.join(d, "验收.json")
         if os.path.isfile(acc):
             try:
-                meta["checked"] = json.load(open(acc, encoding="utf-8")).get("_验收时间", "")
+                with open(acc, encoding="utf-8") as f:
+                    meta["checked"] = json.load(f).get("_验收时间", "")
             except Exception:
                 pass
         out.append(meta)
@@ -309,7 +314,8 @@ def cmd_start(a):
     print(f"部门文件夹：{root}")
     p = os.path.join(root, NOTES)
     if os.path.isfile(p):
-        text = open(p, encoding="utf-8").read()
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
         lines, head = [], None
         for ln in text.splitlines():  # 只打印有内容的小节（标题下的说明文字不打印），省 token
             if ln.startswith("## "):
@@ -329,7 +335,12 @@ def cmd_start(a):
         tips = []
         if chars > NOTES_MAX_CHARS * 0.8:
             tips.append(f"部门说明快到篇幅上限（{_size_line(chars)}），任务结束时请用户一起合并精简")
-        days = (dt.date.today() - dt.date.fromisoformat(d)).days if d else None
+        days = None
+        if d:
+            try:
+                days = (dt.date.today() - dt.date.fromisoformat(d)).days
+            except ValueError:
+                days = None
         if n >= 5 and (days is None or days > REVIEW_DAYS):
             tips.append(("部门说明还没复核过" if days is None else f"部门说明已 {days} 天没复核") +
                         "：任务结束时顺便请用户看一遍（note-list），确认没问题后运行 note-review --by <用户名>")
@@ -351,7 +362,8 @@ def _read_summary(d):
     p = os.path.join(d, runio.SUMMARY)
     if not os.path.isfile(p):
         return None
-    return json.load(open(p, encoding="utf-8"))
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def _values(doc):
@@ -419,13 +431,14 @@ def _structure_diff(sample_struct, new_file):
 def cmd_recipe_save(a):
     root = find_dept_dir(a.dept_dir)
     name = a.name.strip()
-    if not name or re.search(r"[\\/:*?\"<>|]", name):
+    if not name or name in (".", "..") or re.search(r"[\\/:*?\"<>|]", name):
         raise SystemExit("配方名不能为空，也不能含 \\ / : * ? \" < > |")
     src = os.path.abspath(os.path.expanduser(a.from_dir))
     script = os.path.join(src, "script.py")
     if not os.path.isfile(script):
         raise SystemExit(f"{src} 里没有 script.py")
-    code = open(script, encoding="utf-8").read()
+    with open(script, encoding="utf-8") as f:
+        code = f.read()
     if "io_args" not in code or "save_summary" not in code:
         raise SystemExit("script.py 要先改成可重跑的写法：用 runio.io_args 接收 --input/--out，用 save_summary 写结果摘要"
                          "（见 /opt/company/skills/公司-部门说明与配方/SKILL.md），改好重跑一次再存。")
@@ -450,12 +463,17 @@ def cmd_recipe_save(a):
     samples = []
     for p in inputs:
         q = os.path.join(stage, "样例", os.path.basename(p))
+        if os.path.exists(q):
+            shutil.rmtree(stage, ignore_errors=True)
+            raise SystemExit(f"样例文件名重复：{os.path.basename(p)}")
         shutil.copy2(p, q)
         samples.append(q)
     tmp = tempfile.mkdtemp(prefix="配方验收_")
-    r = _run_script(os.path.join(stage, "script.py"), samples, tmp, root)
-    got = _read_summary(tmp)
-    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        r = _run_script(os.path.join(stage, "script.py"), samples, tmp, root)
+        got = _read_summary(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     if r.returncode != 0 or got is None:
         shutil.rmtree(stage, ignore_errors=True)
         raise SystemExit("用样例重跑失败，配方没有保存（脚本可能依赖了别的文件）：\n" + _tail(r.stderr or r.stdout))
@@ -494,7 +512,13 @@ def cmd_recipe_save(a):
         if os.path.isdir(os.path.join(dst, "历史")):
             shutil.move(os.path.join(dst, "历史"), hist)
         os.makedirs(hist, exist_ok=True)
-        shutil.move(dst, os.path.join(hist, dt.datetime.now().strftime("%Y%m%d_%H%M%S")))
+        ts_base = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        hist_dst = os.path.join(hist, ts_base)
+        idx = 2
+        while os.path.exists(hist_dst):
+            hist_dst = os.path.join(hist, f"{ts_base}_{idx}")
+            idx += 1
+        shutil.move(dst, hist_dst)
     os.rename(stage, dst)
     print(f"已保存部门配方「{name}」：{os.path.relpath(dst, root)}/（script.py、SKILL.md、验收.json、样例/）")
     print("验收值：" + json.dumps({k: v for k, v in acc.items() if not k.startswith("_")}, ensure_ascii=False)[:300])
@@ -527,7 +551,8 @@ def cmd_recipe_run(a):
         raise SystemExit("找不到输入文件：" + "；".join(missing))
     acc = {}
     try:
-        acc = json.load(open(os.path.join(r["dir"], "验收.json"), encoding="utf-8"))
+        with open(os.path.join(r["dir"], "验收.json"), encoding="utf-8") as f:
+            acc = json.load(f)
     except Exception:
         pass
     sample_struct = acc.get("_样例结构") or {}
@@ -576,7 +601,8 @@ def cmd_recipe_check(a):
     bad = 0
     for r in rs:
         try:
-            acc = json.load(open(os.path.join(r["dir"], "验收.json"), encoding="utf-8"))
+            with open(os.path.join(r["dir"], "验收.json"), encoding="utf-8") as f:
+                acc = json.load(f)
         except Exception:
             print(f"[跳过] {r['name']}：没有 验收.json")
             continue
@@ -585,8 +611,11 @@ def cmd_recipe_check(a):
             print(f"[跳过] {r['name']}：样例文件不全")
             continue
         tmp = tempfile.mkdtemp(prefix="配方回归_")
-        res = _run_script(os.path.join(r["dir"], "script.py"), samples, tmp, root)
-        got = _read_summary(tmp)
+        try:
+            res = _run_script(os.path.join(r["dir"], "script.py"), samples, tmp, root)
+            got = _read_summary(tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         if res.returncode != 0 or got is None:
             bad += 1
             print(f"[失败] {r['name']}：运行出错\n" + _tail(res.stderr or res.stdout, 8))
@@ -597,7 +626,6 @@ def cmd_recipe_check(a):
                 print(f"[不一致] {r['name']}：" + "；".join(diff[:5]))
             else:
                 print(f"[OK] {r['name']}")
-        shutil.rmtree(tmp, ignore_errors=True)
     print(f"共 {len(rs)} 个配方，{'全部通过' if not bad else f'{bad} 个有问题'}")
     return 1 if bad else 0
 

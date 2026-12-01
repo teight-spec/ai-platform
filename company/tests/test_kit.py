@@ -60,10 +60,12 @@ class T01_Runio(unittest.TestCase):
             f = sample_xlsx(os.path.join(tmp, "in.xlsx"))
             out = os.path.join(tmp, "out")
             script = os.path.join(tmp, "script.py")
-            open(script, "w", encoding="utf-8").write(SCRIPT % (KIT, f, out))
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(SCRIPT % (KIT, f, out))
             r = run(script)
             self.assertEqual(r.returncode, 0, r.stderr)
-            doc = json.load(open(os.path.join(out, "结果摘要.json"), encoding="utf-8"))
+            with open(os.path.join(out, "结果摘要.json"), encoding="utf-8") as fh:
+                doc = json.load(fh)
             self.assertAlmostEqual(doc["总金额"], 65.5)
             self.assertEqual(doc["行数"], 4)
             self.assertEqual(doc["按仓库"]["A仓"], 40)
@@ -73,7 +75,22 @@ class T01_Runio(unittest.TestCase):
             out2 = os.path.join(tmp, "out2")
             r = run(script, "--input", f2, "--out", out2)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(json.load(open(os.path.join(out2, "结果摘要.json"), encoding="utf-8"))["总金额"], 1)
+            with open(os.path.join(out2, "结果摘要.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["总金额"], 1)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_save_summary_converts_numpy_nan_and_inf(self):
+        import numpy as np
+        import runio
+        tmp = tempfile.mkdtemp()
+        try:
+            p = runio.save_summary({"nan_val": np.float64("nan"), "inf_val": np.float64("inf"), "ok": np.int64(7)}, out=tmp)
+            with open(p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertIsNone(doc["nan_val"])
+            self.assertIsNone(doc["inf_val"])
+            self.assertEqual(doc["ok"], 7)
         finally:
             shutil.rmtree(tmp)
 
@@ -96,7 +113,8 @@ class T02_Dept(unittest.TestCase):
         self.d("note", "--section", "术语", "--by", "张三", "A仓 = 主仓库")
         r = self.d("note", "--section", "字段口径", "--by", "李四", "金额 = 含税金额")
         self.assertIn("未重复写入", r.stdout)
-        text = open(os.path.join(self.root, "05_模板", "部门说明.md"), encoding="utf-8").read()
+        with open(os.path.join(self.root, "05_模板", "部门说明.md"), encoding="utf-8") as fh:
+            text = fh.read()
         self.assertIn(MARK, text)
         self.assertEqual(text.count("金额 = 含税金额"), 1)
         self.assertLess(text.index("A仓 = 主仓库"), text.index("金额 = 含税金额"))  # 按小节放
@@ -112,10 +130,12 @@ class T02_Dept(unittest.TestCase):
         self.assertIn("已经有口径", r.stdout)
         r = self.d("note", "--replace", "入库金额", "--by", "李四", "入库金额 = 数量 × 不含税单价")
         self.assertEqual(r.returncode, 0, r.stderr)
-        text = open(os.path.join(self.root, "05_模板", "部门说明.md"), encoding="utf-8").read()
+        with open(os.path.join(self.root, "05_模板", "部门说明.md"), encoding="utf-8") as fh:
+            text = fh.read()
         self.assertIn("不含税单价", text)
         self.assertNotIn("× 含税单价", text)
-        log = open(os.path.join(self.root, "05_模板", "部门说明_修改记录.md"), encoding="utf-8").read()
+        with open(os.path.join(self.root, "05_模板", "部门说明_修改记录.md"), encoding="utf-8") as fh:
+            log = fh.read()
         self.assertIn("× 含税单价", log)                       # 旧内容留痕
         r = run(self.dept, "--dept-dir", self.root, "note", "--section", "其他", "x" * 50)
         env = dict(os.environ, AI_NOTES_MAX_CHARS="100")
@@ -142,7 +162,8 @@ class T02_Dept(unittest.TestCase):
         src_in = sample_xlsx(os.path.join(self.root, "01_原始数据", "入库_0923.xlsx"))
         task = os.path.join(self.root, "02_输出", "20260924_张三_入库汇总")
         os.makedirs(task)
-        open(os.path.join(task, "script.py"), "w", encoding="utf-8").write(SCRIPT % (KIT, src_in, task))
+        with open(os.path.join(task, "script.py"), "w", encoding="utf-8") as fh:
+            fh.write(SCRIPT % (KIT, src_in, task))
         self.assertEqual(run(os.path.join(task, "script.py")).returncode, 0)
         r = self.d("recipe-save", "--name", "入库汇总", "--from", task, "--desc", "按仓库汇总入库金额", "--by", "张三")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -163,26 +184,40 @@ class T02_Dept(unittest.TestCase):
         # 回归：通过；篡改验收值 → 不一致
         self.assertEqual(self.d("recipe-check").returncode, 0)
         acc = os.path.join(rd, "验收.json")
-        doc = json.load(open(acc, encoding="utf-8"))
+        with open(acc, encoding="utf-8") as fh:
+            doc = json.load(fh)
         doc["总金额"] = 999
-        json.dump(doc, open(acc, "w", encoding="utf-8"), ensure_ascii=False)
+        with open(acc, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
         r = self.d("recipe-check")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("不一致", r.stdout)
-        # 覆盖更新：旧版进 历史/
+        # 覆盖更新：旧版进 历史/（同秒内连续覆盖也不会覆盖或嵌套）
         r = self.d("recipe-save", "--name", "入库汇总", "--from", task, "--desc", "v2", "--overwrite")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(os.listdir(os.path.join(rd, "历史"))), 1)
+        r = self.d("recipe-save", "--name", "入库汇总", "--from", task, "--desc", "v3", "--overwrite")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(os.listdir(os.path.join(rd, "历史"))), 2)
         self.assertEqual(self.d("recipe-check").returncode, 0)
 
     def test_recipe_requires_runio(self):
         task = os.path.join(self.root, "02_输出", "x")
         os.makedirs(task)
-        open(os.path.join(task, "script.py"), "w", encoding="utf-8").write("print(1)\n")
+        with open(os.path.join(task, "script.py"), "w", encoding="utf-8") as fh:
+            fh.write("print(1)\n")
         r = self.d("recipe-save", "--name", "x", "--from", task, "--desc", "x")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("可重跑", r.stdout + r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.root, "04_技能", "x")))
+        empty_label = self.d("recipe-save", "--name", " ", "--from", task, "--desc", "x")
+        self.assertNotEqual(empty_label.returncode, 0)
+
+    def test_start_tolerates_invalid_review_date(self):
+        p = os.path.join(self.root, "05_模板", "部门说明.md")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("# 测试部部门说明\n<!-- 最近复核：2026-02-30 张三 -->\n## 术语\n- A = B\n")
+        r = self.d("start")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class T03_Peek(unittest.TestCase):
@@ -197,6 +232,12 @@ class T03_Peek(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertLessEqual(len(r.stdout.splitlines()), 80)
             self.assertIn("3", r.stdout)
+            dup_csv = os.path.join(tmp, "dup.csv")
+            with open(dup_csv, "w", encoding="utf-8") as fh:
+                fh.write("金额,金额,备注\n10,20,a\n30,40,b\n")
+            r2 = run(os.path.join(KIT, "peek.py"), dup_csv)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("金额", r2.stdout)
         finally:
             shutil.rmtree(tmp)
 
@@ -208,9 +249,11 @@ class T04_ChartsTables(unittest.TestCase):
         try:
             outs = [
                 charts.line(["W1", "W2", "W3"], {"金额": [1, 2, 3]}, "金额 · 测试", "万元", os.path.join(tmp, "a.png")),
+                charts.line([], {"金额": []}, "空 · 测试", "万元", os.path.join(tmp, "empty.png"), target=10),
                 charts.bar([f"类{i}" for i in range(12)], list(range(12)), "多类别 · 测试", "个", os.path.join(tmp, "b.png")),
+                charts.bar(["A", "B"], [10, None], "缺数 · 测试", "个", os.path.join(tmp, "b_none.png")),
                 charts.bar_compare(["A", "B"], {"上周": [1, 2], "本周": [2, 1]}, "对比 · 测试", "个", os.path.join(tmp, "c.png")),
-                charts.combo(["1月", "2月"], [100, 120], [0.95, 1.02], "组合 · 测试", "万元", "达成率", os.path.join(tmp, "d.png"), rate=True),
+                charts.combo(["1月", "2月"], [100, None], [0.95, 1.02], "组合 · 测试", "万元", "达成率", os.path.join(tmp, "d.png"), rate=True),
             ]
             for o in outs:
                 self.assertTrue(os.path.getsize(o) > 5000, o)
@@ -247,8 +290,21 @@ class T05_Stamp(unittest.TestCase):
             for _ in range(2):
                 r = run(os.path.join(COMPANY, "stamp_internal.py"), tmp, "-r")
                 self.assertEqual(r.returncode, 0, r.stderr)
-            ws = openpyxl.load_workbook(p).active
+            with open(os.path.join(tmp, "x.xlsx"), "rb") as fh:
+                self.assertGreater(len(fh.read()), 0)
+            wb = openpyxl.load_workbook(p)
+            ws = wb.active
             self.assertEqual(ws.oddFooter.right.text.count(MARK), 1)
+            wb.close()
+            hp = os.path.join(tmp, "x.html")
+            with open(hp, "w", encoding="utf-8") as fh:
+                fh.write("<html><body>ok</body></html>")
+            r = run(os.path.join(COMPANY, "stamp_internal.py"), hp, "--text", "<内部>")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(hp, encoding="utf-8") as fh:
+                html_out = fh.read()
+            self.assertIn("&lt;内部&gt;", html_out)
+            self.assertNotIn("<内部>", html_out)
         finally:
             shutil.rmtree(tmp)
 
@@ -289,6 +345,7 @@ shell.kill()
 
 
 class T09_TermGuard(unittest.TestCase):
+    @unittest.skipUnless(os.path.isdir("/proc"), "需要 Linux /proc")
     def test_kill_long_keep_shell_and_clean_tmp(self):
         tmp = tempfile.mkdtemp()
         try:
@@ -299,7 +356,8 @@ class T09_TermGuard(unittest.TestCase):
             t = time.time() - 3 * 86400
             os.utime(old, (t, t))
             srv = os.path.join(tmp, "server.py")
-            open(srv, "w", encoding="utf-8").write(GUARD_SERVER)
+            with open(srv, "w", encoding="utf-8") as fh:
+                fh.write(GUARD_SERVER)
             guard = os.path.join(COMPANY, "term_guard.py")
             sh = f"TERM_CMD_MAX_MIN=0.05 TERM_GUARD_SCAN_SEC=1 TERM_GUARD_TMP={tmp} {PY} {guard} & exec {PY} {srv}"
             r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=60)

@@ -16,6 +16,7 @@ tables.py —— 公司统一 Excel 输出
   * 数字列千分位；列名含「率」「占比」「%」的按百分比显示
 """
 import datetime as _dt
+import os
 
 MARK = "内部文件，禁止外传"
 BLUE = "2F6FB0"
@@ -90,5 +91,6 @@ def save_excel(path, sheets, titles=None, notes=None, pct_cols=None, decimals=2)
             ws.auto_filter.ref = f"A{header_row}:{get_column_letter(ncol)}{header_row + max(len(df), 1)}"
         ws.oddFooter.right.text = MARK
         ws.sheet_view.showGridLines = False
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     wb.save(path)
     return path

@@ -17,6 +17,7 @@ save_summary 在输出目录写「结果摘要.json」：结论里引用的关�
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import sys
 
@@ -101,12 +102,12 @@ def _plain(v):
         return [_plain(x) for x in v]
     if hasattr(v, "item") and not isinstance(v, (str, bytes)):
         try:
-            return v.item()
+            v = v.item()
         except Exception:
             pass
     if hasattr(v, "isoformat"):
         return v.isoformat()
-    if isinstance(v, float) and v != v:
+    if isinstance(v, float) and not math.isfinite(v):
         return None
     return v
 
@@ -126,5 +127,5 @@ def save_summary(values, out=None):
     doc["_说明"] = MARK
     p = os.path.join(out, SUMMARY)
     with open(p, "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
+        json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
     return p

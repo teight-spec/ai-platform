@@ -1,4 +1,9 @@
-import csv, json, os, shutil, subprocess, sys, tempfile, unittest
+import csv
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1] / "kit"
@@ -99,6 +104,19 @@ class Computation(unittest.TestCase):
             write_csv(self.root / src["文件"], [["日期","分组","件数"],["坏日期","A",3]])
         with self.assertRaisesRegex(weekly.ConfigError, "有效日期"):
             self.facts()
+
+    def test_filter_ignores_nan_phantom_and_draft_reads_gbk(self):
+        import pandas as pd
+        df = pd.DataFrame({"分组": ["A", None, "nan"], "件数": [1, 2, 3]})
+        self.assertEqual(len(weekly.apply_filter(df, {"分组": {"包含": "nan"}}, "test")), 1)
+        self.assertEqual(len(weekly.apply_filter(df, {"分组": {"不等于": " A "}}, "test")), 2)
+        gbk_csv = self.root / "01_原始数据/gbk_样本.csv"
+        gbk_csv.write_text("日期,部门,金额\n2026-09-14,资材,100\n2026-09-15,财务,200\n", encoding="gbk")
+        r = subprocess.run([sys.executable, "-B", str(KIT / "weekly.py"), "draft",
+                            "--dept-dir", str(self.root), "--file", "01_原始数据/gbk_样本.csv"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("日期列：日期", r.stdout)
 
 
 if __name__ == "__main__":

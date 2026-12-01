@@ -30,6 +30,7 @@ import sqlite3
 import threading
 import time
 import urllib.parse
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -111,10 +112,15 @@ DEPT_COLORS = ["#2F6FB0", "#3A9A5B", "#D9822B", "#8C8C8C", "#7B5EA7", "#C0392B"]
 _db_lock = threading.Lock()
 
 
+@contextmanager
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -214,8 +220,6 @@ def calc_cost(prompt, completion, cached):
 
 
 # ----------------------------------------------------------------- 工具函数
-from contextlib import asynccontextmanager
-
 _client: httpx.AsyncClient = None
 STARTED = now_cn()
 
@@ -251,8 +255,11 @@ def who(request: Request):
 def auth_dept(request: Request):
     auth = request.headers.get("authorization", "")
     key = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not key:
+        return None
+    candidate = key.encode("utf-8")
     for k, code in KEY_TO_DEPT.items():
-        if key and hmac.compare_digest(k, key):
+        if hmac.compare_digest(k.encode("utf-8"), candidate):
             return code
     return None
 
@@ -280,17 +287,18 @@ TRUNC_NOTE = ("……【费用闸门：这段工具输出共 {n} 字，太长，
 
 
 def _cut(text):
-    if len(text) <= TOOL_OUTPUT_MAX_CHARS or "【费用闸门：这段工具输出共" in text:
+    if TOOL_OUTPUT_MAX_CHARS <= 0 or len(text) <= TOOL_OUTPUT_MAX_CHARS or "【费用闸门：这段工具输出共" in text:
         return text, False
     head = int(TOOL_OUTPUT_MAX_CHARS * 0.6)
     tail = TOOL_OUTPUT_MAX_CHARS - head
-    return text[:head] + "\n" + TRUNC_NOTE.format(n=len(text), cut=len(text) - head - tail) + "\n" + text[-tail:], True
+    tail_text = text[-tail:] if tail > 0 else ""
+    return text[:head] + "\n" + TRUNC_NOTE.format(n=len(text), cut=len(text) - head - tail) + "\n" + tail_text, True
 
 
 def truncate_tool_outputs(body):
     """把过长的工具结果（role=tool）截成「开头 60% + 结尾 40%」。规则固定，同一条历史每次截得一样，不影响缓存命中。
     返回截断的条数。"""
-    if not TOOL_OUTPUT_MAX_CHARS:
+    if TOOL_OUTPUT_MAX_CHARS <= 0:
         return 0
     n = 0
     for m in body.get("messages") or []:
@@ -466,10 +474,12 @@ async def mock_chat(body, dept, model, stream, meta, t0, cut_note=""):
 
 def mock_embeddings(body):
     import hashlib
-    import math
     inp = body.get("input", "")
     items = inp if isinstance(inp, list) else [inp]
-    dim = int(body.get("dimensions") or 1024)
+    raw_dim = body.get("dimensions")
+    dim = 1024 if raw_dim is None else int(raw_dim)
+    if not 1 <= dim <= 8192:
+        raise ValueError("dimensions must be between 1 and 8192")
     data, chars = [], 0
     for i, it in enumerate(items):
         t = it if isinstance(it, str) else json.dumps(it)
@@ -511,6 +521,8 @@ async def chat_completions(request: Request):
         body = await request.json()
     except Exception:
         return err(400, "费用闸门：请求体不是合法 JSON。")
+    if not isinstance(body, dict):
+        return err(400, "费用闸门：请求体必须是 JSON 对象。")
     for k, v in EXTRA_BODY.items():
         body.setdefault(k, v)
     if STRIP_STREAM_OPTIONS:
@@ -544,8 +556,15 @@ async def chat_completions(request: Request):
         return err(502, f"费用闸门：连接智谱失败（{type(e).__name__}）。请打开自检页查看网络状态。", "upstream_unreachable")
 
     if resp.status_code != 200 or not stream:
-        raw = await resp.aread()
-        await resp.aclose()
+        try:
+            raw = await resp.aread()
+        except Exception as e:
+            log_call(dept=dept, endpoint="chat", model=model, stream=int(stream), prompt_tokens=0,
+                     completion_tokens=0, cached_tokens=0, cost=0.0, estimated=0, status=599,
+                     latency_ms=int((time.monotonic() - t0) * 1000), note=f"读取上游响应失败: {type(e).__name__}", **meta)
+            return err(502, f"费用闸门：读取智谱响应失败（{type(e).__name__}）。", "upstream_read_error")
+        finally:
+            await resp.aclose()
         latency = int((time.monotonic() - t0) * 1000)
         p = c = cached = 0
         estimated = 0
@@ -577,9 +596,13 @@ async def chat_completions(request: Request):
     state = {"usage": None, "out_chars": 0, "buf": b"", "done": False}
 
     def scan(chunk: bytes):
-        state["buf"] += chunk
-        while b"\n" in state["buf"]:
-            line, state["buf"] = state["buf"].split(b"\n", 1)
+        data = state["buf"] + chunk
+        if b"\n" not in data:
+            state["buf"] = data
+            return
+        lines = data.split(b"\n")
+        state["buf"] = lines.pop()
+        for line in lines:
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -644,14 +667,24 @@ async def embeddings(request: Request):
     dept = auth_dept(request)
     if not dept:
         return err(401, "费用闸门：部门密钥无效。", "invalid_key")
+    if not UPSTREAM_KEY and not MOCK:
+        return err(503, "费用闸门：尚未配置智谱 API 密钥（.env 里的 ZHIPU_API_KEY）。", "no_upstream_key")
     info = spend_info(dept)
     if info["blocked"]:
         return err(402, budget_block_message(info), "budget_exceeded")
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return err(400, "费用闸门：请求体不是合法 JSON。")
+    if not isinstance(body, dict):
+        return err(400, "费用闸门：请求体必须是 JSON 对象。")
     meta = who(request)
     t0 = time.monotonic()
     if MOCK:
-        data = mock_embeddings(body)
+        try:
+            data = mock_embeddings(body)
+        except (TypeError, ValueError) as e:
+            return err(400, f"费用闸门：请求参数不合法（{e}）。")
         p = data["usage"]["prompt_tokens"]
         meta["task"] = "embedding"
         log_call(dept=dept, endpoint="embeddings", model=str(body.get("model", "")), stream=0, prompt_tokens=p,
@@ -731,6 +764,12 @@ def esc(v):
     return html.escape("" if v is None else str(v))
 
 
+def valid_month(s):
+    if not s or not re.fullmatch(r"[0-9]{4}-[0-9]{2}", s):
+        return None
+    return s if int(s[:4]) > 0 and 1 <= int(s[5:7]) <= 12 else None
+
+
 def budget_rows(month):
     rows = []
     for i, code in enumerate(DEPTS):
@@ -760,7 +799,7 @@ async def check_upstream():
             return False, "不通：域名解析失败", "请检查 DSM 控制面板 → 网络 → DNS 服务器（可填 218.2.2.2 或公司路由器地址）。"
         if "CERTIFICATE" in msg.upper() or "SSL" in msg.upper():
             return False, "不通：证书校验失败", "公司可能有上网行为管理设备在解密 HTTPS，需要导入其根证书。"
-        return False, f"不通：{esc(msg)[:120]}", "请截图发给平台管理员。"
+        return False, f"不通：{msg[:120]}", "请截图发给平台管理员。"
     except Exception as e:
         return False, f"不通：{type(e).__name__}", "请截图发给平台管理员。"
 
@@ -778,10 +817,11 @@ async def selfcheck():
         db_ok, last_ok = False, f"{type(e).__name__}"
     init_items = []
     try:
-        rep = json.load(open(_env("INIT_REPORT", "/init-report/init_report.json"), encoding="utf-8"))
+        with open(_env("INIT_REPORT", "/init-report/init_report.json"), encoding="utf-8") as f:
+            rep = json.load(f)
         for it in rep.get("results", []):
             init_items.append((f"部门文件夹「AI{it['dept']}」", it["ok"], "写入正常" if it["ok"] else "终端无法写入",
-                               "" if it["ok"] else esc("；".join(it["msgs"][-1:]))))
+                               "" if it["ok"] else "；".join(it["msgs"][-1:])))
     except FileNotFoundError:
         init_items.append(("部门文件夹", False, "未找到初始化报告", "确认 ai-init-folders 容器已运行过（看它的日志）。"))
     except Exception as e:
@@ -802,7 +842,7 @@ async def selfcheck():
          "" if ADMIN_PASSWORD else "在 .env 里填写 GATE_ADMIN_PASSWORD。"),
     ] + init_items
     trs = "".join(
-        f"<tr><td>{esc(n)}</td><td class='{'ok' if good else 'bad'}'>{'✔' if good else '✘'} {t}</td><td class='muted'>{h}</td></tr>"
+        f"<tr><td>{esc(n)}</td><td class='{'ok' if good else 'bad'}'>{'✔' if good else '✘'} {esc(t)}</td><td class='muted'>{esc(h)}</td></tr>"
         for n, good, t, h in items)
     month = month_of()
     brs = "".join(
@@ -823,12 +863,15 @@ def auth_level(request: Request):
     if not auth.lower().startswith("basic "):
         return None
     try:
-        _user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+        _user, sep, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
+        if not sep:
+            return None
+        candidate = pw.encode("utf-8")
     except Exception:
         return None
-    if ADMIN_PASSWORD and hmac.compare_digest(pw, ADMIN_PASSWORD):
+    if ADMIN_PASSWORD and hmac.compare_digest(candidate, ADMIN_PASSWORD.encode('utf-8')):
         return "admin"
-    if VIEWER_PASSWORD and hmac.compare_digest(pw, VIEWER_PASSWORD):
+    if VIEWER_PASSWORD and hmac.compare_digest(candidate, VIEWER_PASSWORD.encode('utf-8')):
         return "viewer"
     return None
 
@@ -870,7 +913,7 @@ def svg_daily(month):
             v = val.get(d, {}).get(code, 0)
             h = (H - 20) * v / mx
             if h > 0:
-                parts.append(f'<rect x="{x + 2:.1f}" y="{base - h:.1f}" width="{bw - 4:.1f}" height="{h:.1f}" fill="{DEPT_COLORS[j % len(DEPT_COLORS)]}"><title>{d} {DEPTS[code]["name"]} ¥{v:.3f}</title></rect>')
+                parts.append(f'<rect x="{x + 2:.1f}" y="{base - h:.1f}" width="{bw - 4:.1f}" height="{h:.1f}" fill="{DEPT_COLORS[j % len(DEPT_COLORS)]}"><title>{esc(d)} {esc(DEPTS[code]["name"])} ¥{v:.3f}</title></rect>')
                 base -= h
         if i % 2 == 0:
             parts.append(f'<text x="{x + bw / 2:.1f}" y="{H + 16}" font-size="11" text-anchor="middle" fill="#888">{d[8:]}</text>')
@@ -888,7 +931,7 @@ async def admin(request: Request, month: str = "", msg: str = ""):
     if not view_ok(request):
         return need_auth()
     is_admin = admin_ok(request)
-    month = month or month_of()
+    month = valid_month(month) or month_of()
     with db() as c:
         months = [r["month"] for r in c.execute("SELECT DISTINCT month FROM calls ORDER BY month DESC").fetchall()]
         tot = c.execute("SELECT COUNT(*) n, COALESCE(SUM(cost),0) s, COALESCE(SUM(prompt_tokens),0) p, COALESCE(SUM(completion_tokens),0) o, COALESCE(SUM(estimated),0) e FROM calls WHERE month=?", (month,)).fetchone()
@@ -902,7 +945,7 @@ async def admin(request: Request, month: str = "", msg: str = ""):
         recent = c.execute("SELECT * FROM calls WHERE month=? ORDER BY id DESC LIMIT 50", (month,)).fetchall()
     if month_of() not in months:
         months.insert(0, month_of())
-    opts = "".join(f'<option {"selected" if m == month else ""}>{m}</option>' for m in months)
+    opts = "".join(f'<option {"selected" if m == month else ""}>{esc(m)}</option>' for m in months)
     brs = "".join(
         f"<tr><td>{esc(s['name'])}</td><td class='num'>¥{s['spent']:.2f}</td>"
         + (f"<td><form method='post' action='/admin/budget' style='margin:0;display:flex;gap:6px'>"
@@ -1126,7 +1169,7 @@ def svg_stacked(labels, series, unit, title, height=200, decimals=0):
 async def admin_value(request: Request, month: str = ""):
     if not view_ok(request):
         return need_auth()
-    month = month if re.match(r"^\d{4}-\d{2}$", month or "") else month_of()
+    month = valid_month(month) or month_of()
     months6 = last_months(month, 6)
     use = usage_by_dept(months6)
     assets = {code: dept_assets(code) for code in DEPTS}
@@ -1136,7 +1179,7 @@ async def admin_value(request: Request, month: str = ""):
         all_months.insert(0, month_of())
     if month not in all_months:
         all_months.append(month)
-    opts = "".join(f'<option {"selected" if m == month else ""}>{m}</option>' for m in all_months)
+    opts = "".join(f'<option {"selected" if m == month else ""}>{esc(m)}</option>' for m in all_months)
 
     def u(code, mo, k):
         return (use.get((code, mo)) or {}).get(k) or 0
@@ -1247,11 +1290,12 @@ async def admin_drift(request: Request):
 async def admin_budget(request: Request):
     if not admin_ok(request):
         return need_auth()
-    form = urllib.parse.parse_qs((await request.body()).decode("utf-8"))
+    form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
     dept = (form.get("dept") or [""])[0]
     try:
         limit = round(float((form.get("limit") or [""])[0]), 2)
-        assert limit >= 0 and dept in DEPTS
+        if not (math.isfinite(limit) and limit >= 0 and dept in DEPTS):
+            raise ValueError
     except Exception:
         return RedirectResponse("/admin?msg=" + urllib.parse.quote("上限格式不对，请填数字"), status_code=303)
     with _db_lock, db() as c:
@@ -1266,6 +1310,8 @@ async def admin_testkey(request: Request):
         return need_auth()
     if MOCK:
         return RedirectResponse("/admin?msg=" + urllib.parse.quote("当前是模拟模式，不会连接智谱，无需测试密钥。"), status_code=303)
+    if not DEPTS or not MODELS:
+        return RedirectResponse("/admin?msg=" + urllib.parse.quote("尚未配置部门或模型。"), status_code=303)
     dept = EXEC_DEPT if EXEC_DEPT in DEPTS else next(iter(DEPTS))
     body = {"model": MODELS[0], "messages": [{"role": "user", "content": "只回复：好"}], "max_tokens": 16, "stream": False}
     t0 = time.monotonic()
@@ -1293,7 +1339,7 @@ async def admin_testkey(request: Request):
 async def admin_export(request: Request, month: str = ""):
     if not view_ok(request):
         return need_auth()
-    month = month or month_of()
+    month = valid_month(month) or month_of()
     with db() as c:
         rows = c.execute("SELECT * FROM calls WHERE month=? ORDER BY id", (month,)).fetchall()
     buf = io.StringIO()
@@ -1313,7 +1359,7 @@ async def admin_export(request: Request, month: str = ""):
 
 
 async def _form(request):
-    return {k: v[0] for k, v in urllib.parse.parse_qs((await request.body()).decode("utf-8"), keep_blank_values=True).items()}
+    return {k: v[0] for k, v in urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
 
 
 def _result_page(title, log):

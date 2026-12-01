@@ -17,6 +17,7 @@ charts.py —— 公司统一出图
   * 标题写「什么数据 · 时间范围」，纵轴写单位
   * 输出 PNG 200dpi；返回保存路径
 """
+import math
 import os
 import warnings
 
@@ -64,7 +65,7 @@ def fmt(v, decimals=None):
         v = float(v)
     except (TypeError, ValueError):
         return str(v)
-    if v != v:  # NaN
+    if math.isnan(v):
         return "—"
     if decimals is None:
         decimals = 0 if abs(v) >= 100 else (1 if abs(v) >= 1 else 2)
@@ -72,7 +73,7 @@ def fmt(v, decimals=None):
 
 
 def pct(v, decimals=1):
-    if v is None or v != v:
+    if v is None or math.isnan(v):
         return "—"
     return f"{v * 100:+.{decimals}f}%"
 
@@ -85,7 +86,7 @@ def _save(fig, out):
 
 
 def _nums(vals):
-    return [None if v is None or (isinstance(v, float) and v != v) else float(v) for v in vals]
+    return [None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v) for v in vals]
 
 
 def line(x, series, title, unit, out, decimals=None, size=(8, 4.2), target=None, label_last_only=False):
@@ -104,8 +105,9 @@ def line(x, series, title, unit, out, decimals=None, size=(8, 4.2), target=None,
                         fontsize=9 if last else 8, color=c if last else "#595959", fontweight="bold" if last else None)
     if target is not None:
         ax.axhline(target, color=ORANGE, ls="--", lw=1.2)
-        ax.annotate(f"目标 {fmt(target, decimals)}", (x[0], target), textcoords="offset points", xytext=(0, 4),
-                    fontsize=8, color=ORANGE)
+        if x:
+            ax.annotate(f"目标 {fmt(target, decimals)}", (x[0], target), textcoords="offset points", xytext=(0, 4),
+                        fontsize=8, color=ORANGE)
     ax.set_title(title, loc="left")
     ax.set_ylabel(unit or "")
     ax.margins(y=0.18)
@@ -122,23 +124,24 @@ def bar(categories, values, title, unit, out, decimals=None, sort=True, color=BL
     if top:
         pairs = pairs[:top]
     cats = [p[0] for p in pairs]
-    vals = [p[1] or 0 for p in pairs]
+    vals = [p[1] for p in pairs]
+    plot_vals = [float("nan") if v is None else v for v in vals]
     horizontal = len(cats) > 8
     if horizontal:
         fig, ax = plt.subplots(figsize=size or (8, max(3.5, 0.38 * len(cats) + 1)))
-        bars = ax.barh(cats[::-1], vals[::-1], color=color, height=0.6)
+        bars = ax.barh(cats[::-1], plot_vals[::-1], color=color, height=0.6)
         for b, v in zip(bars, vals[::-1]):
-            ax.annotate(fmt(v, decimals), (b.get_width(), b.get_y() + b.get_height() / 2), xytext=(4, 0),
-                        textcoords="offset points", va="center", fontsize=8.5)
+            ax.annotate(fmt(v, decimals), (0 if v is None else b.get_width(), b.get_y() + b.get_height() / 2),
+                        xytext=(4, 0), textcoords="offset points", va="center", fontsize=8.5)
         ax.set_xlabel(unit or "")
         ax.grid(axis="y", visible=False)
         ax.margins(x=0.15)
     else:
         fig, ax = plt.subplots(figsize=size or (8, 4.2))
-        bars = ax.bar(cats, vals, color=color, width=0.6)
+        bars = ax.bar(cats, plot_vals, color=color, width=0.6)
         for b, v in zip(bars, vals):
-            ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 4),
-                        textcoords="offset points", ha="center", fontsize=9)
+            ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, 0 if v is None else b.get_height()),
+                        xytext=(0, 4), textcoords="offset points", ha="center", fontsize=9)
         ax.set_ylabel(unit or "")
         ax.grid(axis="x", visible=False)
         ax.margins(y=0.15)
@@ -196,10 +199,10 @@ def combo(x, bars_vals, line_vals, title, bar_unit, line_label, out, rate=False,
     """柱+折线双轴（如 金额 + 达成率）。rate=True 时折线按百分比显示。"""
     x = [str(v) for v in x]
     fig, ax = plt.subplots(figsize=size)
-    bvals = [v or 0 for v in _nums(bars_vals)]
-    bs = ax.bar(x, bvals, color=BLUE, width=0.6, label=bar_unit)
+    bvals = _nums(bars_vals)
+    bs = ax.bar(x, [float("nan") if v is None else v for v in bvals], color=BLUE, width=0.6, label=bar_unit)
     for b, v in zip(bs, bvals):
-        ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, b.get_height()), xytext=(0, 3),
+        ax.annotate(fmt(v, decimals), (b.get_x() + b.get_width() / 2, 0 if v is None else b.get_height()), xytext=(0, 3),
                     textcoords="offset points", ha="center", fontsize=8.5)
     ax.set_ylabel(bar_unit or "")
     ax.grid(axis="x", visible=False)
