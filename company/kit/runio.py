@@ -20,6 +20,8 @@ import json
 import math
 import os
 import sys
+import tempfile
+import warnings
 
 _STATE = {"inputs": [], "out": None}
 SUMMARY = "结果摘要.json"
@@ -62,28 +64,28 @@ def _header_guess(df_raw):
 
 def structure(path):
     """文件结构指纹：{sheet 名: [表头列名…]}。只读前 10 行，大文件也很快；不是表格文件返回 {}"""
-    import warnings
-    warnings.filterwarnings("ignore")
     ext = os.path.splitext(path)[1].lower()
-    try:
-        import pandas as pd
-        if ext in (".csv", ".txt"):
-            data = None
-            for enc in ("utf-8-sig", "gbk", "gb18030"):
-                try:
-                    data = {"(CSV)": pd.read_csv(path, header=None, nrows=10, dtype=object, encoding=enc)}
-                    break
-                except UnicodeDecodeError:
-                    continue
-            if data is None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            import pandas as pd
+            if ext in (".csv", ".txt"):
+                data = None
+                for enc in ("utf-8-sig", "gbk", "gb18030"):
+                    try:
+                        data = {"(CSV)": pd.read_csv(path, header=None, nrows=10, dtype=object, encoding=enc)}
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if data is None:
+                    return {}
+            elif ext in (".xlsx", ".xlsm", ".xls"):
+                data = pd.read_excel(path, sheet_name=None, header=None, nrows=10, dtype=object,
+                                     engine="xlrd" if ext == ".xls" else None)
+            else:
                 return {}
-        elif ext in (".xlsx", ".xlsm", ".xls"):
-            data = pd.read_excel(path, sheet_name=None, header=None, nrows=10, dtype=object,
-                                 engine="xlrd" if ext == ".xls" else None)
-        else:
+        except Exception:
             return {}
-    except Exception:
-        return {}
     out = {}
     for name, df in data.items():
         if df.empty:
@@ -96,6 +98,8 @@ def structure(path):
 
 def _plain(v):
     """numpy / pandas 的数字、日期转成 JSON 能存的普通值"""
+    if v is None:
+        return None
     if isinstance(v, dict):
         return {str(k): _plain(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -103,6 +107,13 @@ def _plain(v):
     if hasattr(v, "item") and not isinstance(v, (str, bytes)):
         try:
             v = v.item()
+        except Exception:
+            pass
+    if not isinstance(v, (str, bytes, dict, list, tuple)):
+        try:
+            import pandas as pd
+            if pd.isna(v):
+                return None
         except Exception:
             pass
     if hasattr(v, "isoformat"):
@@ -126,6 +137,15 @@ def save_summary(values, out=None):
     doc["_生成时间"] = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     doc["_说明"] = MARK
     p = os.path.join(out, SUMMARY)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
+    fd, tmp = tempfile.mkstemp(prefix=".结果摘要_", suffix=".tmp", dir=out)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2, allow_nan=False)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return p

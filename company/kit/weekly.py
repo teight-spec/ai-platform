@@ -32,15 +32,16 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from zipfile import BadZipFile
 from pathlib import Path
+from zipfile import BadZipFile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import weekly_state as state
+import weekly_state as state  # noqa: E402
 
 CONFIG_REL = os.path.join("05_模板", "周报配置.json")
 HISTORY_REL = os.path.join("03_周报", "指标历史.csv")
@@ -1075,6 +1076,7 @@ def cmd_review(a):
 def _font(run, size=None, bold=None, color=None, name="WenQuanYi Zen Hei"):
     from pptx.dml.color import RGBColor
     from pptx.oxml.ns import qn
+    from pptx.util import Pt
     f = run.font
     f.name = name
     rpr = run._r.get_or_add_rPr()
@@ -1085,7 +1087,7 @@ def _font(run, size=None, bold=None, color=None, name="WenQuanYi Zen Hei"):
             rpr.append(el)
         el.set("typeface", name)
     if size:
-        f.size = __import__("pptx.util", fromlist=["Pt"]).Pt(size)
+        f.size = Pt(size)
     if bold is not None:
         f.bold = bold
     if color:
@@ -1200,7 +1202,6 @@ def render_deck(facts, core, notes, focus, out_dir, manual_lines=()):
     ms = {m["名称"]: m for m in f["指标"]}
 
     # 1 封面
-    from pptx.util import Inches  # noqa: F401
     s = d.prs.slides.add_slide(d.prs.slide_layouts[6])
     d.n += 1
     _rect(s, 0, 0, 13.333, 7.5, "FFFFFF")
@@ -1326,13 +1327,19 @@ def render_deck(facts, core, notes, focus, out_dir, manual_lines=()):
 def convert_weekly(pptx):
     office = os.path.join(os.path.dirname(HERE), "office2pdf.py")
     stamp = os.path.join(os.path.dirname(HERE), "stamp_internal.py")
-    r = subprocess.run([sys.executable, office, str(pptx), "--keep"], capture_output=True, text=True)
+    try:
+        r = subprocess.run([sys.executable, office, str(pptx), "--keep"], capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError("转 PDF 超时（>180 秒）；保留上次正式版") from exc
     pdf = Path(pptx).with_suffix(".pdf")
     if r.returncode != 0 or not pdf.is_file():
         raise ConfigError("转 PDF 失败；保留上次正式版：" + (r.stderr or r.stdout)[-400:])
     if not os.path.isfile(stamp):
         raise ConfigError("缺少内部标注工具；保留上次正式版")
-    stamped = subprocess.run([sys.executable, stamp, str(pdf)], capture_output=True, text=True)
+    try:
+        stamped = subprocess.run([sys.executable, stamp, str(pdf)], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError("内部标注超时（>120 秒）；保留上次正式版") from exc
     if stamped.returncode or "跳过（缺 " in stamped.stdout or "[ok]" not in stamped.stdout:
         raise ConfigError("内部标注未完成；保留上次正式版：" + (stamped.stderr or stamped.stdout)[-400:])
     return pdf
@@ -1396,8 +1403,8 @@ def cmd_render(a):
                 receipt = state.verify_revision(out_dir, week, review_id, expected_inputs=inputs)
     by_role = {r["类型"]: r["文件"] for r in receipt["文件"]}
     pdf = revision / by_role["报告"]
-    txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True, text=True).stdout \
-        if shutil_which("pdftotext") else ""
+    txt = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True, text=True, timeout=60).stdout \
+        if shutil.which("pdftotext") else ""
     pages = txt.count("\f") or "?"
     print(f"完成：{pdf}（{pages} 页）")
     print(f"同版数据表：{revision / by_role['数据']}")
@@ -1421,11 +1428,6 @@ def cmd_verify(a):
         print(f"{week} / {a.review_id} · PDF、Excel 和底稿均与交付回执一致")
         for f in receipt["文件"]:
             print(f"  {f['类型']}：{f['文件']}")
-
-
-def shutil_which(x):
-    import shutil
-    return shutil.which(x)
 
 
 # ============================================================ check / draft

@@ -70,7 +70,6 @@ C. 平台数据（账号、对话、费用记录）坏了
 3. 本机管理页「一键初始化」→ 每行绿勾 →「配置检查」显示完全一致
 4. 菜单 8 同步到 NAS → 按《本机测试说明》第四节重启对应容器 → NAS 管理页「一键初始化」→ 自检页全绿
 5. NAS 上也跑一次测试：Container Manager → 容器 ai-term-zc → 终端机 → python3 /opt/company/tests/test_kit.py
-6. 需要上传 GitHub 时：跑脱敏导出脚本，再双击「推送到GitHub.bat」
 升级 Open WebUI 版本：先只在本机 .env.local 改版本号 → 菜单 2 → 一键初始化（看有没有失败行）→ 配置检查 → 菜单 C；
 全部正常再改 NAS 的 .env。升级最容易坏的是一键初始化（它调用 Open WebUI 的内部接口）。
 

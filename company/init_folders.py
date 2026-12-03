@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 import shutil
+import sys
+import tempfile
 from datetime import datetime
 
 BASE = "/depts"
@@ -25,7 +27,11 @@ GID = int(os.getenv("TERMINAL_GID", "100"))
 
 results = []
 for name in sorted(os.listdir(BASE)):
+    if name.startswith((".", "@")):
+        continue
     root = os.path.join(BASE, name)
+    if not os.path.isdir(root):
+        continue
     item = {"dept": name, "ok": True, "msgs": []}
     try:
         for s in SUBDIRS:
@@ -44,9 +50,10 @@ for name in sorted(os.listdir(BASE)):
                 item["msgs"].append(f"04_技能/{sk} 被部门改过，已保留；它会优先于公司技能，请管理员对照新版公司技能决定是否删除")
         for s in SUBDIRS:  # 尽量放开权限；群晖 ACL 文件夹可能不允许，失败不要紧，以写入测试为准
             try:
-                os.chmod(os.path.join(root, s), 0o777)
+                os.chmod(os.path.join(root, s), 0o775)
             except Exception:
                 pass
+        sys.stdout.flush()
         pid = os.fork()
         if pid == 0:
             code = 0
@@ -63,9 +70,9 @@ for name in sorted(os.listdir(BASE)):
                 code = 3
             os._exit(code)
         _, status = os.waitpid(pid, 0)
-        if os.WEXITSTATUS(status) != 0:
+        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
             item["ok"] = False
-            item["msgs"].append("终端账号（UID %d）无法写入。请检查该共享文件夹的写入权限是否已开放给终端账号，截图 ai-init-folders 日志发给管理员。" % UID)
+            item["msgs"].append(f"终端账号（UID {UID}）无法写入。请检查该共享文件夹的写入权限是否已开放给终端账号，截图 ai-init-folders 日志发给管理员。")
         else:
             item["msgs"].append("终端账号写入测试通过")
     except Exception as e:
@@ -74,7 +81,17 @@ for name in sorted(os.listdir(BASE)):
     results.append(item)
     print(("[OK]   " if item["ok"] else "[FAIL] ") + name + "：" + "；".join(item["msgs"]), flush=True)
 
-os.makedirs(os.path.dirname(REPORT), exist_ok=True)
-with open(REPORT, "w", encoding="utf-8") as f:
-    json.dump({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "results": results}, f, ensure_ascii=False, indent=2)
+report_dir = os.path.dirname(os.path.abspath(REPORT)) or "."
+os.makedirs(report_dir, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".init_report_", suffix=".tmp", dir=report_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "results": results}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, REPORT)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 print("部门文件夹初始化完成", flush=True)

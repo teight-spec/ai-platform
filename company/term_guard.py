@@ -14,10 +14,10 @@ term_guard.py —— 部门终端守护
 日志直接打到容器日志（Container Manager → 容器 → 日志），每次终止或清理都有一行记录。
 手工检查：python3 /opt/company/term_guard.py --once   （只扫描一次并打印，不常驻）
 """
+import argparse
 import os
 import shutil
 import signal
-import sys
 import time
 from datetime import datetime
 
@@ -26,7 +26,12 @@ TMP_KEEP_H = float(os.getenv("TERM_TMP_KEEP_HOURS", "24"))
 SCAN_SEC = float(os.getenv("TERM_GUARD_SCAN_SEC", "30"))
 TMP_EVERY_SEC = 3600
 TMP_DIR = os.getenv("TERM_GUARD_TMP", "/tmp")
-KEEP_IN_TMP = {".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix"}
+KEEP_IN_TMP = {".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix", "matplotlib"}
+_mpl_dir = os.getenv("MPLCONFIGDIR", "").strip()
+if _mpl_dir:
+    _mpl_base = os.path.basename(os.path.normpath(_mpl_dir))
+    if _mpl_base and _mpl_base not in (".", ".."):
+        KEEP_IN_TMP.add(_mpl_base)
 HZ = os.sysconf("SC_CLK_TCK")
 
 
@@ -84,9 +89,19 @@ def long_commands(table, server_pid, now):
     return res
 
 
-def stop_tree(table, pid):
-    victims = [pid] + descendants(table, pid)
-    pgids = {table[p][1] for p in victims if p in table}
+def stop_tree(table, pid, server_pid=None):
+    protected_pids = {os.getpid()}
+    protected_pgids = {os.getpgrp()}
+    if server_pid is not None:
+        protected_pids.add(server_pid)
+        if server_pid in table:
+            protected_pgids.add(table[server_pid][1])
+        try:
+            protected_pgids.add(os.getpgid(server_pid))
+        except OSError:
+            pass
+    victims = [p for p in ([pid] + descendants(table, pid)) if p not in protected_pids]
+    pgids = {table[p][1] for p in victims if p in table} - protected_pgids
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for g in pgids:
             try:
@@ -157,15 +172,19 @@ def scan(server_pid):
     now = uptime()
     killed = 0
     for pid, minutes, cmd in long_commands(table, server_pid, now):
-        n = stop_tree(table, pid)
+        n = stop_tree(table, pid, server_pid=server_pid)
         killed += 1
         log(f"终止超时命令（已运行 {minutes:.1f} 分钟，上限 {MAX_MIN:g} 分钟，连同子进程共 {n} 个）：{cmd[:200]}")
     return killed
 
 
 def main():
-    if "--once" in sys.argv:
-        server = int(sys.argv[sys.argv.index("--server") + 1]) if "--server" in sys.argv else None
+    ap = argparse.ArgumentParser(description="部门终端守护：超时命令终止与 /tmp 临时文件清理")
+    ap.add_argument("--once", action="store_true", help="只扫描一次并打印，不常驻")
+    ap.add_argument("--server", type=int, default=None, help="指定 Open Terminal 主进程 PID（配合 --once）")
+    args = ap.parse_args()
+    if args.once:
+        server = args.server
         table = proc_table()
         if server is None:  # 找 open-terminal 主进程
             server = next((p for p, v in table.items() if any("open-terminal" in a for a in v[3][:2])), None)

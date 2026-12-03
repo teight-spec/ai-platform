@@ -57,8 +57,9 @@ def convert(src, outdir, keep, timeout=180):
         except subprocess.TimeoutExpired:
             return False, f"转换超时（>{timeout} 秒）：{src}"
         produced = os.path.join(work, os.path.basename(base) + ".pdf")
-        if not os.path.isfile(produced) or os.path.getsize(produced) == 0:
-            return False, f"转换失败：{src}\n{(r.stdout or '')[-500:]}{(r.stderr or '')[-500:]}"
+        if r.returncode != 0 or not os.path.isfile(produced) or os.path.getsize(produced) == 0:
+            detail = (r.stderr or "").strip()[-500:] or (r.stdout or "").strip()[-500:]
+            return False, f"转换失败（退出码 {r.returncode}）：{src}" + (f"\n{detail}" if detail else "")
         dst = os.path.join(outdir, os.path.basename(base) + ".pdf")
         shutil.move(produced, dst)
         msg = f"已生成：{dst}"

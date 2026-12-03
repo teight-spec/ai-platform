@@ -101,15 +101,23 @@ exit /b 0
 rem ------------------------------------------------------------ C 测试
 :tests
 echo.
-echo [1/2] 公司工具包回归测试（在资材终端里跑，只用 /tmp 临时文件）
-%DC% exec -T term-zc python3 /opt/company/tests/test_kit.py
+echo [1/3] 公司工具包与周报对账回归测试（在资材终端里跑，只用 /tmp 临时文件）
+%DC% exec -T term-zc python3 -B -m unittest discover -s /opt/company/tests -p "test_*.py" -v
 if errorlevel 1 (
   echo.
-  echo [有问题] 上面有失败项，先别同步 NAS。平台没启动时先选 2。
+  echo [有问题] 工具包测试有失败项，先别同步 NAS。平台没启动时先选 2。
   goto done
 )
 echo.
-echo [2/2] 各部门配方回归（用配方自带的样例重跑，和验收值比对；没有配方的部门会显示「暂无」）
+echo [2/3] 费用闸门回归测试
+%DC% exec -T cost-gate python -B -m unittest discover -s /gate/tests -p "test_*.py" -v
+if errorlevel 1 (
+  echo.
+  echo [有问题] 费用闸门测试有失败项，先别同步 NAS。
+  goto done
+)
+echo.
+echo [3/3] 各部门配方回归（用配方自带的样例重跑，和验收值比对；没有配方的部门会显示「暂无」）
 for %%t in (term-zc term-cw term-yx term-zb) do (
   echo ---- %%t
   %DC% exec -T %%t python3 /opt/company/kit/dept.py recipe-check
@@ -196,7 +204,7 @@ if not exist "%NAS_DIR%\docker-compose.yml" (
   echo        先在资源管理器地址栏打开 \\<NAS-IP>\docker 登录一次，再回来重试。
   goto done
 )
-set "RC=robocopy "%~dp0." "%NAS_DIR%" /E /XO /R:1 /W:2 /NJH /NDL /NP /FP /XD "%~dp0data" "%~dp0data-local" "%~dp0nas-sim" "%~dp0镜像" __pycache__ .git /XF .env .env.local docker-compose.local.yml 本机测试工具.bat 本机测试说明.txt *.pyc *.zip *.docx"
+set "RC=robocopy "%~dp0." "%NAS_DIR%" /E /XO /R:1 /W:2 /NJH /NDL /NP /FP /XD "%~dp0data" "%~dp0data-local" "%~dp0nas-sim" "%~dp0镜像" __pycache__ .pytest_cache .ruff_cache .venv .git .github /XF .env .env.local .env.ci .gitignore .gitattributes pyproject.toml .DS_Store docker-compose.local.yml 本机测试工具.bat 本机测试说明.txt *.pyc *.zip *.docx"
 echo 预览：下面这些文件会被复制到 NAS（只增不删；NAS 上更新的文件会跳过）
 echo 不会碰：NAS 的 data 文件夹、.env（密钥）、部门共享文件夹
 echo --------------------------------------------------------------

@@ -17,6 +17,7 @@ charts.py —— 公司统一出图
   * 标题写「什么数据 · 时间范围」，纵轴写单位
   * 输出 PNG 200dpi；返回保存路径
 """
+import logging
 import math
 import os
 import warnings
@@ -34,6 +35,7 @@ _CJK = ["WenQuanYi Zen Hei", "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "D
 
 def _setup():
     warnings.filterwarnings("ignore", message=".*Glyph.*missing from font")  # 缺字警告会刷屏、浪费 token
+    logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
     have = {f.name for f in font_manager.fontManager.ttflist}
     if not any(f in have for f in _CJK[:-1]):  # 系统里没有中文字体时，直接加载公司字体文件
         ttc = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fonts", "wqy-zenhei.ttc")
@@ -65,7 +67,7 @@ def fmt(v, decimals=None):
         v = float(v)
     except (TypeError, ValueError):
         return str(v)
-    if math.isnan(v):
+    if not math.isfinite(v):
         return "—"
     if decimals is None:
         decimals = 0 if abs(v) >= 100 else (1 if abs(v) >= 1 else 2)
@@ -73,9 +75,15 @@ def fmt(v, decimals=None):
 
 
 def pct(v, decimals=1):
-    if v is None or math.isnan(v):
+    if v is None:
         return "—"
-    return f"{v * 100:+.{decimals}f}%"
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(fv):
+        return "—"
+    return f"{fv * 100:+.{decimals}f}%"
 
 
 def _save(fig, out):
@@ -86,7 +94,18 @@ def _save(fig, out):
 
 
 def _nums(vals):
-    return [None if v is None or (isinstance(v, float) and math.isnan(v)) else float(v) for v in vals]
+    out = []
+    for v in vals:
+        if v is None or isinstance(v, bool):
+            out.append(None)
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            out.append(None)
+            continue
+        out.append(fv if math.isfinite(fv) else None)
+    return out
 
 
 def line(x, series, title, unit, out, decimals=None, size=(8, 4.2), target=None, label_last_only=False):
@@ -156,7 +175,12 @@ def bar_compare(categories, series, title, unit, out, decimals=None, size=None):
     cats = [str(c) for c in categories]
     names = list(series.keys())
     n = len(names)
-    colors = ([GRAY] * (n - 1) + [BLUE]) if n <= 2 else PALETTE[:n]
+    if n == 0:
+        fig, ax = plt.subplots(figsize=size or (8, 4.2))
+        ax.set_title(title, loc="left", pad=14)
+        ax.set_ylabel(unit or "")
+        return _save(fig, out)
+    colors = ([GRAY] * (n - 1) + [BLUE]) if n <= 2 else [PALETTE[i % len(PALETTE)] for i in range(n)]
     horizontal = len(cats) > 8
     import numpy as np
     idx = np.arange(len(cats))
@@ -191,7 +215,7 @@ def bar_compare(categories, series, title, unit, out, decimals=None, size=None):
         ax.grid(axis="x", visible=False)
         ax.margins(y=0.15)
     ax.set_title(title, loc="left", pad=14)
-    ax.legend(frameon=False, ncol=n, loc="lower right", bbox_to_anchor=(1, 1.0), fontsize=9)
+    ax.legend(frameon=False, ncol=min(n, 6), loc="lower right", bbox_to_anchor=(1, 1.0), fontsize=9)
     return _save(fig, out)
 
 

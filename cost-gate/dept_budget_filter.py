@@ -13,9 +13,14 @@ import httpx
 class Filter:
     class Valves(BaseModel):
         gate_url: str = Field(default="http://cost-gate:8000", description="费用闸门的内部地址")
-        dept_codes: str = Field(default="zc,cw,yx,gl", description="部门代码（= 模型连接前缀），逗号分隔")
+        dept_codes: str = Field(default="zc,cw,yx,zb", description="部门代码（= 模型连接前缀），逗号分隔")
         priority: int = Field(default=0, description="过滤器执行顺序")
         long_chat_hint: bool = Field(default=True, description="对话太长时提示员工新开对话，并请助手在本轮结束时收尾")
+
+    _NUDGE_TEXT = (
+        "（平台提示，不用单独回复：本对话已经比较长。做完当前这一步后，如有本次新确认的口径，"
+        "先列出「建议记入部门说明」；再用一句话建议用户点「新对话」继续。）"
+    )
 
     def __init__(self):
         self.valves = self.Valves()
@@ -32,10 +37,17 @@ class Filter:
     def _nudge_model(body: dict):
         """只影响本次发给模型的内容（不写进对话记录）：请助手做完这一步后收尾"""
         msgs = body.get("messages") or []
-        if not msgs or msgs[-1].get("role") != "user" or not isinstance(msgs[-1].get("content"), str):
+        if not msgs or not isinstance(msgs[-1], dict) or msgs[-1].get("role") != "user":
             return
-        msgs[-1]["content"] += ("\n\n（平台提示，不用单独回复：本对话已经比较长。做完当前这一步后，如有本次新确认的口径，"
-                                "先列出「建议记入部门说明」；再用一句话建议用户点「新对话」继续。）")
+        content = msgs[-1].get("content")
+        if isinstance(content, str):
+            msgs[-1]["content"] = content + "\n\n" + Filter._NUDGE_TEXT
+        elif isinstance(content, list):
+            for part in reversed(content):
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    part["text"] = part["text"] + "\n\n" + Filter._NUDGE_TEXT
+                    return
+            content.append({"type": "text", "text": Filter._NUDGE_TEXT})
 
     async def inlet(self, body: dict, __user__: dict = None, __model__: dict = None, __event_emitter__=None,
                     __metadata__: dict = None) -> dict:

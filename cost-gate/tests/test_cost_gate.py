@@ -167,8 +167,14 @@ class TestCostGate(unittest.TestCase):
         cases = [(503, {}), (200, []), (200, {"name": "汇总暂不可用"})]
         for status, payload in cases:
             with self.subTest(status=status, payload=payload):
-                transport = httpx.MockTransport(lambda _: httpx.Response(status, json=payload))
-                with patch.object(httpx, "AsyncClient", side_effect=lambda **opts: new_client(transport=transport, **opts)):
+                transport = httpx.MockTransport(
+                    lambda _, s=status, p=payload: httpx.Response(s, json=p)
+                )
+                with patch.object(
+                    httpx,
+                    "AsyncClient",
+                    side_effect=lambda t=transport, **opts: new_client(transport=t, **opts),
+                ):
                     out = asyncio.run(flt.inlet(body, __model__={"id": "zc.glm-5.3-flash"}))
                 self.assertEqual(out, body)
 
@@ -228,6 +234,194 @@ class TestCostGate(unittest.TestCase):
             db.execute("SELECT 1")
         with patch.object(self.app_mod, "ADMIN_PASSWORD", "测试密码"):
             self.assertEqual(self.client.get("/admin", headers=_basic("测试密码")).status_code, 200)
+
+    def test_parse_depts_rejects_placeholders_and_duplicates(self):
+        parse = self.app_mod.parse_depts
+        for bad in (
+            "zc|资材部|50|请填写密钥",
+            "zc|资材部|50|请生成随机值",
+            "zc|资材部|50|same-key;cw|财务部|50|same-key",
+            "zc|资材部|50|k1;zc|资材二部|50|k2",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    parse(bad)
+        ok = parse("zc|资材部|50|k1;zb|总裁办|80|k2")
+        self.assertEqual(set(ok), {"zc", "zb"})
+
+    def test_log_call_rejects_unknown_columns(self):
+        with self.assertRaises(ValueError):
+            self.app_mod.log_call(dept="zc", bogus_col="x")
+
+    def test_csv_formula_injection_neutralized(self):
+        csv_safe = self.app_mod._csv_safe
+        for raw in ("=SUM(A1:A2)", "+cmd|' /C calc'!A0", "-1+1", "@SUM(1,2)", "\t=1", "\r=1"):
+            self.assertEqual(csv_safe(raw), "'" + raw)
+        self.assertEqual(csv_safe("正常文本"), "正常文本")
+        self.assertEqual(csv_safe(123), 123)
+
+        self.app_mod.log_call(
+            dept="zc", endpoint="chat", model="glm-5.3-flash", stream=0,
+            prompt_tokens=1, completion_tokens=1, cached_tokens=0, cost=0.0,
+            estimated=0, status=200, latency_ms=1,
+            user_id="u-csv", user_name="=HYPERLINK(\"http://evil\")",
+            user_email="@bad@example.com", user_role="user", chat_id="csv-inj",
+            task="chat", note="+2+3",
+        )
+        r = self.client.get("/admin/export.csv", headers=_basic("viewer-pw"))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("'=HYPERLINK(", r.text)
+        self.assertIn("'@bad@example.com", r.text)
+        self.assertIn("'+2+3", r.text)
+
+    def test_embeddings_blocked_logged_and_non_200_free_with_content_type(self):
+        # 1) Blocked dept logs 402 to calls
+        with patch.object(self.app_mod, "get_limit", return_value=0.0):
+            r_blk = self.client.post(
+                "/v1/embeddings",
+                headers={"Authorization": "Bearer k-zc", "x-openwebui-chat-id": "emb-blocked"},
+                json={"input": "blocked"},
+            )
+        self.assertEqual(r_blk.status_code, 402)
+        with self.app_mod.db() as db:
+            row = db.execute(
+                "SELECT endpoint, task, status, cost FROM calls WHERE chat_id=?",
+                ("emb-blocked",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual((row["endpoint"], row["task"], row["status"], row["cost"]), ("embeddings", "embedding", 402, 0.0))
+
+        # 2) Upstream non-200 sets cost=0.0 and preserves upstream content-type
+        upstream = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    502,
+                    content=b"<html>bad gateway</html>",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+            ),
+            trust_env=False,
+        )
+        try:
+            with (
+                patch.object(self.app_mod, "MOCK", False),
+                patch.object(self.app_mod, "UPSTREAM_KEY", "offline-unit-fixture"),
+                patch.object(self.app_mod, "_client", upstream),
+            ):
+                r_err = self.client.post(
+                    "/v1/embeddings",
+                    headers={"Authorization": "Bearer k-zc", "x-openwebui-chat-id": "emb-502"},
+                    json={"input": "hi", "model": "embedding-3"},
+                )
+        finally:
+            asyncio.run(upstream.aclose())
+        self.assertEqual(r_err.status_code, 502)
+        self.assertEqual(r_err.headers["content-type"].split(";")[0], "text/html")
+        with self.app_mod.db() as db:
+            row2 = db.execute(
+                "SELECT status, cost, prompt_tokens FROM calls WHERE chat_id=?",
+                ("emb-502",),
+            ).fetchone()
+        self.assertIsNotNone(row2)
+        self.assertEqual((row2["status"], row2["cost"], row2["prompt_tokens"]), (502, 0.0, 0))
+
+    def test_admin_testkey_missing_key_and_non_json_200(self):
+        with (
+            patch.object(self.app_mod, "MOCK", False),
+            patch.object(self.app_mod, "UPSTREAM_KEY", ""),
+        ):
+            r_no_key = self.client.post("/admin/testkey", headers=_basic("admin-pw"), follow_redirects=False)
+        self.assertEqual(r_no_key.status_code, 303)
+        self.assertIn("ZHIPU_API_KEY", urllib.parse.unquote(r_no_key.headers["location"]))
+
+        upstream = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, text="<html>portal login</html>", headers={"content-type": "text/html"})
+            ),
+            trust_env=False,
+        )
+        try:
+            with (
+                patch.object(self.app_mod, "MOCK", False),
+                patch.object(self.app_mod, "UPSTREAM_KEY", "offline-unit-fixture"),
+                patch.object(self.app_mod, "_client", upstream),
+            ):
+                r_html = self.client.post("/admin/testkey", headers=_basic("admin-pw"), follow_redirects=False)
+        finally:
+            asyncio.run(upstream.aclose())
+        self.assertEqual(r_html.status_code, 303)
+        loc = urllib.parse.unquote(r_html.headers["location"])
+        self.assertIn("非合法 JSON" if "非合法 JSON" in loc else "不是合法 JSON", loc)
+
+    def test_budget_filter_defaults_and_multimodal_nudge(self):
+        import dept_budget_filter
+        flt = dept_budget_filter.Filter()
+        self.assertIn("zb", flt.valves.dept_codes.split(","))
+        self.assertEqual(flt._dept({"id": "zb.glm-5.3-flash"}), "zb")
+
+        # Multimodal with existing text block
+        body_mm = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                        {"type": "text", "text": "看图说话"},
+                    ],
+                }
+            ]
+        }
+        flt._nudge_model(body_mm)
+        self.assertIn("平台提示", body_mm["messages"][0]["content"][1]["text"])
+
+        # Multimodal image-only list appends a new text part
+        body_img = {
+            "messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}
+            ]
+        }
+        flt._nudge_model(body_img)
+        self.assertEqual(len(body_img["messages"][0]["content"]), 2)
+        self.assertEqual(body_img["messages"][0]["content"][1]["type"], "text")
+        self.assertIn("平台提示", body_img["messages"][0]["content"][1]["text"])
+
+    def test_owui_setup_diff_baseline_rotation_and_context_manager(self):
+        import owui_setup
+
+        diffs = []
+        owui_setup._diff(
+            {"a": 1, "b": {"x": "old", "drop": True}, "long": "x" * 70},
+            {"a": 1, "b": {"x": "new", "add": 2}, "long": "y" * 70},
+            "",
+            diffs,
+        )
+        paths = [d[0] for d in diffs]
+        self.assertIn("b › x", paths)
+        self.assertIn("b › drop", paths)
+        self.assertIn("b › add", paths)
+        self.assertIn("long", paths)
+
+        async def _exercise():
+            depts = {"zc": {"code": "zc", "name": "资材部", "limit": 50.0, "key": "k-zc"}}
+            async with owui_setup.Setup("http://owui.invalid", "a@b", "pw", depts, "zb") as st:
+                self.assertFalse(st.client.is_closed)
+                with tempfile.TemporaryDirectory() as d:
+                    async def fake_snap():
+                        return {"部门组": {"资材部": {"说明": "ok"}}}
+                    st.snapshot = fake_snap
+                    for _ in range(25):
+                        await st.save_baseline(d)
+                    base_file = Path(d) / "基线.json"
+                    self.assertTrue(base_file.is_file())
+                    loaded = json.loads(base_file.read_text(encoding="utf-8"))
+                    self.assertEqual(loaded["配置"]["部门组"]["资材部"]["说明"], "ok")
+                    hist = [p.name for p in Path(d).iterdir() if p.name.startswith("基线_") and p.name.endswith(".json")]
+                    self.assertEqual(len(hist), owui_setup.BASELINE_KEEP)
+                    tmp_leftovers = [p.name for p in Path(d).iterdir() if p.name.endswith(".tmp")]
+                    self.assertEqual(tmp_leftovers, [])
+            self.assertTrue(st.client.is_closed)
+
+        asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

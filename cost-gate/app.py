@@ -92,14 +92,23 @@ except Exception:
 def parse_depts(raw):
     """GATE_DEPTS 格式：代码|名称|月上限元|密钥;代码|名称|月上限元|密钥"""
     out = {}
+    seen_keys = {}
     for part in raw.split(";"):
         part = part.strip()
         if not part:
             continue
         f = [x.strip() for x in part.split("|")]
-        if len(f) != 4 or not f[3]:
+        if len(f) != 4 or not f[0] or not f[1] or not f[3]:
             raise SystemExit(f"GATE_DEPTS 配置格式错误：{part!r}（应为 代码|名称|月上限|密钥）")
-        out[f[0]] = {"code": f[0], "name": f[1], "limit": float(f[2]), "key": f[3]}
+        code, name, raw_limit, key = f
+        if any(p in key for p in ("请填写", "请生成")):
+            raise SystemExit(f"GATE_DEPTS 部门「{name}」({code}) 的密钥仍是占位符，请在 .env 里生成随机密钥")
+        if code in out:
+            raise SystemExit(f"GATE_DEPTS 部门代码重复：{code!r}")
+        if key in seen_keys:
+            raise SystemExit(f"GATE_DEPTS 部门「{name}」({code}) 与「{seen_keys[key]}」使用了重复密钥，各部门密钥必须唯一")
+        seen_keys[key] = f"{name}({code})"
+        out[code] = {"code": code, "name": name, "limit": float(raw_limit), "key": key}
     return out
 
 
@@ -204,7 +213,19 @@ def spend_info(dept, month=None):
             "warn": pct >= WARN_PCT, "blocked": spent >= limit}
 
 
+CALL_COLUMNS = frozenset({
+    "ts", "month", "day",
+    "dept", "user_id", "user_name", "user_email", "user_role",
+    "chat_id", "task", "endpoint", "model", "stream",
+    "prompt_tokens", "completion_tokens", "cached_tokens",
+    "cost", "estimated", "status", "latency_ms", "note",
+})
+
+
 def log_call(**kw):
+    bad_cols = set(kw) - CALL_COLUMNS
+    if bad_cols:
+        raise ValueError(f"非法的调用日志字段：{sorted(bad_cols)}")
     ts = now_cn()
     row = dict(ts=ts.isoformat(timespec="seconds"), month=month_of(ts), day=ts.strftime("%Y-%m-%d"))
     row.update(kw)
@@ -671,6 +692,11 @@ async def embeddings(request: Request):
         return err(503, "费用闸门：尚未配置智谱 API 密钥（.env 里的 ZHIPU_API_KEY）。", "no_upstream_key")
     info = spend_info(dept)
     if info["blocked"]:
+        meta_blocked = who(request)
+        meta_blocked["task"] = "embedding"
+        log_call(dept=dept, endpoint="embeddings", model="", stream=0, prompt_tokens=0, completion_tokens=0,
+                 cached_tokens=0, cost=0.0, estimated=0, status=402, latency_ms=0,
+                 note="部门本月额度已用完", **meta_blocked)
         return err(402, budget_block_message(info), "budget_exceeded")
     try:
         body = await request.json()
@@ -696,16 +722,19 @@ async def embeddings(request: Request):
     except Exception as e:
         return err(502, f"费用闸门：连接智谱失败（{type(e).__name__}）。", "upstream_unreachable")
     p = 0
-    try:
-        p = int((resp.json().get("usage") or {}).get("prompt_tokens") or 0)
-    except Exception:
-        pass
+    if resp.status_code == 200:
+        try:
+            p = int((resp.json().get("usage") or {}).get("prompt_tokens") or 0)
+        except Exception:
+            pass
+    cost = (p * PRICE_EMBED / 1_000_000) if resp.status_code == 200 else 0.0
     meta["task"] = "embedding"
     log_call(dept=dept, endpoint="embeddings", model=str(body.get("model", "")), stream=0,
-             prompt_tokens=p, completion_tokens=0, cached_tokens=0, cost=p * PRICE_EMBED / 1_000_000,
+             prompt_tokens=p, completion_tokens=0, cached_tokens=0, cost=cost,
              estimated=0, status=resp.status_code, latency_ms=int((time.monotonic() - t0) * 1000),
              note="" if resp.status_code == 200 else resp.text[:300], **meta)
-    return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+    ctype = resp.headers.get("content-type", "application/json")
+    return Response(content=resp.content, status_code=resp.status_code, media_type=ctype.split(";")[0])
 
 
 # ----------------------------------------------------------------- 额度查询（给 Open WebUI 过滤器用）
@@ -808,9 +837,13 @@ async def check_upstream():
 async def selfcheck():
     ok_up, up_text, up_hint = await check_upstream()
     try:
+        if DB_PATH != ":memory:" and not (
+            os.access(DB_PATH, os.W_OK) and os.access(os.path.dirname(os.path.abspath(DB_PATH)) or ".", os.W_OK)
+        ):
+            raise PermissionError("数据库文件或目录不可写")
         with _db_lock, db() as c:
-            c.execute("CREATE TABLE IF NOT EXISTS _probe(x)")
-            c.execute("DROP TABLE _probe")
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("ROLLBACK")
             last = c.execute("SELECT ts FROM calls WHERE status=200 ORDER BY id DESC LIMIT 1").fetchone()
         db_ok, last_ok = True, (last["ts"] if last else "暂无")
     except Exception as e:
@@ -1016,7 +1049,7 @@ async def admin(request: Request, month: str = "", msg: str = ""):
 # ----------------------------------------------------------------- 月度价值页
 def dept_folder(code):
     """部门代码 → 共享文件夹名（资材部 → 资材，总裁办 → 总裁办），与部门终端一致"""
-    return DEPTS[code]["name"].rstrip("部")
+    return DEPTS[code]["name"].removesuffix("部")
 
 
 def _week_month(name):
@@ -1132,11 +1165,16 @@ def svg_stacked(labels, series, unit, title, height=200, decimals=0):
     tot = [sum(s[2][i] for s in series) for i in range(len(labels))]
     raw = max(tot + [0]) or 1
     step = 10 ** math.floor(math.log10(raw / 4))
-    step = next(k * step for k in (1, 2, 2.5, 5, 10) if k * step * 4 >= raw)  # 刻度取整：1/2/2.5/5 × 10^n
+    step = next((k * step for k in (1, 2, 2.5, 5, 10) if k * step * 4 >= raw), 10 * step)  # 刻度取整：1/2/2.5/5 × 10^n
     mx = step * 4
-    tick = (lambda v: f"{v:,.{0 if step >= 1 else 2}f}")
+
+    def tick(v):
+        return f"{v:,.{0 if step >= 1 else 2}f}"
+
     bw = (W - pad * 2) / max(len(labels), 1)
-    fmt = (lambda v: f"{v:,.{decimals}f}")
+
+    def fmt(v):
+        return f"{v:,.{decimals}f}"
     parts = [f'<svg viewBox="0 0 {W} {H + 56}" width="100%" role="img" aria-label="{esc(title)}">',
              f'<text x="{pad}" y="14" font-size="13" font-weight="700" fill="#1F3B5C">{esc(title)}</text>',
              f'<text x="{W - pad}" y="14" font-size="11" text-anchor="end" fill="#888">单位：{esc(unit)}</text>']
@@ -1257,19 +1295,24 @@ async def admin_value(request: Request, month: str = ""):
 
 
 # ----------------------------------------------------------------- 配置检查
+def _csv_safe(v):
+    """防止 Excel CSV 公式注入：以公式触发字符开头时加前导单引号"""
+    if isinstance(v, str) and v and v[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
+
+
 @app.post("/admin/drift", response_class=HTMLResponse)
 async def admin_drift(request: Request):
     if not admin_ok(request):
         return need_auth()
     from owui_setup import Setup
     f = await _form(request)
-    st = Setup(OWUI_URL, f.get("email", ""), f.get("password", ""), DEPTS, EXEC_DEPT)
-    try:
-        when, diffs = await st.check_drift(BASELINE_DIR)
-    except Exception as e:
-        return _result_page("配置检查", [(False, str(e))])
-    finally:
-        await st.client.aclose()
+    async with Setup(OWUI_URL, f.get("email", ""), f.get("password", ""), DEPTS, EXEC_DEPT) as st:
+        try:
+            when, diffs = await st.check_drift(BASELINE_DIR)
+        except Exception as e:
+            return _result_page("配置检查", [(False, str(e))])
     if not diffs:
         body = (f"<div class='card'><h2>配置检查</h2><p class='ok'>✔ 和基线（{esc(when)} 一键初始化后）完全一致，没有人在界面上改过本平台的配置。</p>"
                 "<p><a href='/admin'><button>返回管理页</button></a></p></div>")
@@ -1290,10 +1333,10 @@ async def admin_drift(request: Request):
 async def admin_budget(request: Request):
     if not admin_ok(request):
         return need_auth()
-    form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
-    dept = (form.get("dept") or [""])[0]
+    form = await _form(request)
+    dept = form.get("dept", "")
     try:
-        limit = round(float((form.get("limit") or [""])[0]), 2)
+        limit = round(float(form.get("limit", "")), 2)
         if not (math.isfinite(limit) and limit >= 0 and dept in DEPTS):
             raise ValueError
     except Exception:
@@ -1310,6 +1353,8 @@ async def admin_testkey(request: Request):
         return need_auth()
     if MOCK:
         return RedirectResponse("/admin?msg=" + urllib.parse.quote("当前是模拟模式，不会连接智谱，无需测试密钥。"), status_code=303)
+    if not UPSTREAM_KEY:
+        return RedirectResponse("/admin?msg=" + urllib.parse.quote("尚未配置智谱 API 密钥（.env 里的 ZHIPU_API_KEY）。"), status_code=303)
     if not DEPTS or not MODELS:
         return RedirectResponse("/admin?msg=" + urllib.parse.quote("尚未配置部门或模型。"), status_code=303)
     dept = EXEC_DEPT if EXEC_DEPT in DEPTS else next(iter(DEPTS))
@@ -1317,19 +1362,34 @@ async def admin_testkey(request: Request):
     t0 = time.monotonic()
     try:
         r = await _client.post(f"{UPSTREAM_BASE}/chat/completions", headers=upstream_headers(), json=body, timeout=60)
-        ut = usage_tuple((r.json() if r.status_code == 200 else {}).get("usage")) or (0, 0, 0)
-        log_call(dept=dept, user_id="", user_name="管理员自检", user_email="", user_role="admin", chat_id="", task="selfcheck",
-                 endpoint="chat", model=MODELS[0], stream=0, prompt_tokens=ut[0], completion_tokens=ut[1], cached_tokens=ut[2],
-                 cost=calc_cost(*ut), estimated=0, status=r.status_code, latency_ms=int((time.monotonic() - t0) * 1000),
-                 note="" if r.status_code == 200 else r.text[:200])
+        latency = int((time.monotonic() - t0) * 1000)
+        data = None
         if r.status_code == 200:
-            msg = f"密钥有效：智谱正常应答（{int((time.monotonic() - t0) * 1000)} ms，消耗 {ut[0] + ut[1]} tokens）。"
-        elif r.status_code == 401:
-            msg = "密钥无效（HTTP 401）：请检查 .env 里的 ZHIPU_API_KEY。"
-        elif r.status_code == 429:
-            msg = f"智谱返回 429（额度不足或并发超限）：{r.text[:150]}"
+            try:
+                data = r.json()
+            except Exception:
+                data = None
+        if r.status_code == 200 and not isinstance(data, dict):
+            log_call(dept=dept, user_id="", user_name="管理员自检", user_email="", user_role="admin", chat_id="", task="selfcheck",
+                     endpoint="chat", model=MODELS[0], stream=0, prompt_tokens=0, completion_tokens=0, cached_tokens=0,
+                     cost=0.0, estimated=0, status=r.status_code, latency_ms=latency,
+                     note=f"上游返回非 JSON 响应：{r.text[:200]}")
+            msg = f"上游返回 HTTP 200 但不是合法 JSON（可能被代理或网关拦截）：{r.text[:120]}"
         else:
-            msg = f"智谱返回 HTTP {r.status_code}：{r.text[:150]}"
+            ut = (usage_tuple(data.get("usage")) if isinstance(data, dict) else None) or (0, 0, 0)
+            cost = calc_cost(*ut) if r.status_code == 200 else 0.0
+            log_call(dept=dept, user_id="", user_name="管理员自检", user_email="", user_role="admin", chat_id="", task="selfcheck",
+                     endpoint="chat", model=MODELS[0], stream=0, prompt_tokens=ut[0], completion_tokens=ut[1], cached_tokens=ut[2],
+                     cost=cost, estimated=0, status=r.status_code, latency_ms=latency,
+                     note="" if r.status_code == 200 else r.text[:200])
+            if r.status_code == 200:
+                msg = f"密钥有效：智谱正常应答（{latency} ms，消耗 {ut[0] + ut[1]} tokens）。"
+            elif r.status_code == 401:
+                msg = "密钥无效（HTTP 401）：请检查 .env 里的 ZHIPU_API_KEY。"
+            elif r.status_code == 429:
+                msg = f"智谱返回 429（额度不足或并发超限）：{r.text[:150]}"
+            else:
+                msg = f"智谱返回 HTTP {r.status_code}：{r.text[:150]}"
     except Exception as e:
         msg = f"连接智谱失败：{type(e).__name__}。请先看自检页的网络连通项。"
     return RedirectResponse("/admin?msg=" + urllib.parse.quote(msg), status_code=303)
@@ -1347,9 +1407,10 @@ async def admin_export(request: Request, month: str = ""):
     w.writerow(["时间", "部门", "姓名", "邮箱", "角色", "对话ID", "用途", "接口", "模型", "流式", "输入tokens", "缓存命中tokens",
                 "输出tokens", "费用(元)", "是否估算", "HTTP状态", "耗时(ms)", "备注"])
     for r in rows:
-        w.writerow([r["ts"], DEPTS.get(r["dept"], {}).get("name", r["dept"]), r["user_name"], r["user_email"], r["user_role"],
-                    r["chat_id"], r["task"], r["endpoint"], r["model"], r["stream"], r["prompt_tokens"], r["cached_tokens"],
-                    r["completion_tokens"], f"{r['cost']:.6f}", "是" if r["estimated"] else "", r["status"], r["latency_ms"], r["note"]])
+        raw_row = [r["ts"], DEPTS.get(r["dept"], {}).get("name", r["dept"]), r["user_name"], r["user_email"], r["user_role"],
+                   r["chat_id"], r["task"], r["endpoint"], r["model"], r["stream"], r["prompt_tokens"], r["cached_tokens"],
+                   r["completion_tokens"], f"{r['cost']:.6f}", "是" if r["estimated"] else "", r["status"], r["latency_ms"], r["note"]]
+        w.writerow([_csv_safe(v) for v in raw_row])
     w.writerow([])
     w.writerow(["内部文件，禁止外传"])
     data = "﻿" + buf.getvalue()

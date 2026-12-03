@@ -144,16 +144,16 @@ def recalculate(
         tmp_output = os.path.join(outdir, stem + ".xlsx")
 
         if not os.path.isfile(tmp_output):
-            # Try to find any .xlsx file in tmpdir (LibreOffice may behave differently)
-            xlsx_files = [f for f in os.listdir(tmpdir) if f.endswith(".xlsx") and f != os.path.basename(tmp_input)]
+            # Try to find any .xlsx file in outdir (LibreOffice may behave differently)
+            xlsx_files = [f for f in os.listdir(outdir) if f.endswith(".xlsx")]
             if xlsx_files:
-                tmp_output = os.path.join(tmpdir, xlsx_files[0])
+                tmp_output = os.path.join(outdir, xlsx_files[0])
             else:
                 stdout = result.stdout.decode(errors="replace").strip()
                 return False, (
-                    f"LibreOffice succeeded (exit 0) but output file not found in {tmpdir}.\n"
+                    f"LibreOffice succeeded (exit 0) but output file not found in {outdir}.\n"
                     f"stdout: {stdout}\n"
-                    f"Files in tmpdir: {os.listdir(tmpdir)}"
+                    f"Files in outdir: {os.listdir(outdir)}"
                 )
 
         # Copy recalculated file to final destination

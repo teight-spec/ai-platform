@@ -15,6 +15,7 @@ Open WebUI 一键初始化（由费用闸门管理页调用）
 import hashlib
 import json
 import os
+import tempfile
 import time
 from datetime import datetime
 
@@ -23,6 +24,7 @@ import httpx
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_MODEL = os.getenv("GATE_MODELS", "glm-5.3-flash").split(",")[0].strip()
 FILTER_ID = "dept_budget"
+BASELINE_KEEP = 20
 
 # 提示词的写法：固定内容在前、每次都变的内容（用户名、日期）放在最后。
 # 上下文缓存一般按「开头相同的部分」命中（命中部分单价不到正常输入的 1/3，见 .env 的 PRICE_CACHED）；
@@ -163,6 +165,22 @@ def _diff(a, b, path, out):
             out.append((path, _short(a), _short(b)))
 
 
+def _atomic_write_json(path, doc):
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".基线_", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 class Setup:
     def __init__(self, owui_url, email, password, depts, exec_code):
         self.url = owui_url.rstrip("/")
@@ -172,6 +190,12 @@ class Setup:
         self.log = []
         self.client = httpx.AsyncClient(timeout=30, trust_env=False)
         self.h = {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.client.aclose()
 
     def ok(self, msg):
         self.log.append((True, msg))
@@ -216,7 +240,7 @@ class Setup:
         conns = cfg.get("TERMINAL_SERVER_CONNECTIONS", [])
         found = set()
         for c in conns:
-            code = (c.get("id") or "").replace("term-", "")
+            code = (c.get("id") or "").removeprefix("term-")
             if code in gids:
                 c.setdefault("config", {})
                 c["config"] = c["config"] or {}
@@ -250,7 +274,7 @@ class Setup:
     async def ensure_models(self, gids):
         for code, gid in gids.items():
             d = self.depts[code]
-            folder = d["name"].rstrip("部")
+            folder = d["name"].removesuffix("部")
             assistant = f"{folder}助手"
             mid = f"assistant-{code}"
             form = {
@@ -262,7 +286,7 @@ class Setup:
                                           "code_interpreter": False, "citations": False, "usage": True, "terminal": True, "builtin_tools": False,
                                           "status_updates": True}},
                 "params": {"system": (EXEC_PROMPT.format(assistant=assistant, folder=folder,
-                                                         readonly_dirs="、".join(f"~/各部门/{x['name'].rstrip('部')}/" for c2, x in self.depts.items() if c2 != self.exec_code))
+                                                         readonly_dirs="、".join(f"~/各部门/{x['name'].removesuffix('部')}/" for c2, x in self.depts.items() if c2 != self.exec_code))
                                       if code == self.exec_code else
                                       SYSTEM_PROMPT.format(assistant=assistant, dept_name=d["name"], folder=folder)),
                            "function_calling": "native", **MODEL_PARAMS},
@@ -432,12 +456,26 @@ class Setup:
     async def save_baseline(self, folder):
         snap = await self.snapshot()
         os.makedirs(folder, exist_ok=True)
+        now = datetime.now()
         doc = {"_说明": "一键初始化后的 Open WebUI 配置基线",
-               "_时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "配置": snap}
-        with open(os.path.join(folder, "基线.json"), "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2)
-        with open(os.path.join(folder, f"基线_{datetime.now():%Y%m%d_%H%M%S}.json"), "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2)
+               "_时间": now.strftime("%Y-%m-%d %H:%M:%S"), "配置": snap}
+        _atomic_write_json(os.path.join(folder, "基线.json"), doc)
+        ts_base = now.strftime("%Y%m%d_%H%M%S")
+        hist_path = os.path.join(folder, f"基线_{ts_base}.json")
+        idx = 2
+        while os.path.exists(hist_path):
+            hist_path = os.path.join(folder, f"基线_{ts_base}_{idx:02d}.json")
+            idx += 1
+        _atomic_write_json(hist_path, doc)
+        snaps = sorted(
+            fn for fn in os.listdir(folder)
+            if fn.startswith("基线_") and fn.endswith(".json") and os.path.isfile(os.path.join(folder, fn))
+        )
+        for old in snaps[:-BASELINE_KEEP]:
+            try:
+                os.remove(os.path.join(folder, old))
+            except OSError:
+                pass
         self.ok(f"已保存配置基线（{doc['_时间']}）：以后可在管理页「配置检查」发现界面上的手工改动")
 
     async def check_drift(self, folder):
@@ -480,7 +518,7 @@ class Setup:
             name_to_code = {}
             for code, d in self.depts.items():
                 name_to_code[d["name"]] = code
-                name_to_code[d["name"].rstrip("部")] = code
+                name_to_code[d["name"].removesuffix("部")] = code
             n_ok = 0
             for ln, line in enumerate(text.splitlines(), 1):
                 line = line.strip().replace("，", ",")

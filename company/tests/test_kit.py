@@ -82,14 +82,20 @@ class T01_Runio(unittest.TestCase):
 
     def test_save_summary_converts_numpy_nan_and_inf(self):
         import numpy as np
+        import pandas as pd
         import runio
         tmp = tempfile.mkdtemp()
         try:
-            p = runio.save_summary({"nan_val": np.float64("nan"), "inf_val": np.float64("inf"), "ok": np.int64(7)}, out=tmp)
+            p = runio.save_summary(
+                {"nan_val": np.float64("nan"), "inf_val": np.float64("inf"), "pd_na": pd.NA, "pd_nat": pd.NaT, "ok": np.int64(7)},
+                out=tmp,
+            )
             with open(p, encoding="utf-8") as fh:
                 doc = json.load(fh)
             self.assertIsNone(doc["nan_val"])
             self.assertIsNone(doc["inf_val"])
+            self.assertIsNone(doc["pd_na"])
+            self.assertIsNone(doc["pd_nat"])
             self.assertEqual(doc["ok"], 7)
         finally:
             shutil.rmtree(tmp)
@@ -247,42 +253,67 @@ class T04_ChartsTables(unittest.TestCase):
         import charts
         tmp = tempfile.mkdtemp()
         try:
+            many_series = {f"系列{i}": [i + 1, (i + 1) * 2] for i in range(8)}
             outs = [
                 charts.line(["W1", "W2", "W3"], {"金额": [1, 2, 3]}, "金额 · 测试", "万元", os.path.join(tmp, "a.png")),
                 charts.line([], {"金额": []}, "空 · 测试", "万元", os.path.join(tmp, "empty.png"), target=10),
                 charts.bar([f"类{i}" for i in range(12)], list(range(12)), "多类别 · 测试", "个", os.path.join(tmp, "b.png")),
-                charts.bar(["A", "B"], [10, None], "缺数 · 测试", "个", os.path.join(tmp, "b_none.png")),
+                charts.bar(["A", "B", "C"], [10, None, float("inf")], "缺数 · 测试", "个", os.path.join(tmp, "b_none.png")),
                 charts.bar_compare(["A", "B"], {"上周": [1, 2], "本周": [2, 1]}, "对比 · 测试", "个", os.path.join(tmp, "c.png")),
+                charts.bar_compare(["A", "B"], many_series, "多系列对比 · 测试", "个", os.path.join(tmp, "c_many.png")),
+                charts.bar_compare(["A", "B"], {}, "空对比 · 测试", "个", os.path.join(tmp, "c_empty.png")),
                 charts.combo(["1月", "2月"], [100, None], [0.95, 1.02], "组合 · 测试", "万元", "达成率", os.path.join(tmp, "d.png"), rate=True),
             ]
             for o in outs:
-                self.assertTrue(os.path.getsize(o) > 5000, o)
+                self.assertTrue(os.path.getsize(o) > 2000, o)
+            self.assertEqual(charts.fmt(float("inf")), "—")
+            self.assertEqual(charts.pct(float("-inf")), "—")
         finally:
             shutil.rmtree(tmp)
 
     def test_tables(self):
-        import pandas as pd
+        import numpy as np
         import openpyxl
+        import pandas as pd
         from tables import save_excel
         tmp = tempfile.mkdtemp()
         try:
-            p = save_excel(os.path.join(tmp, "t.xlsx"),
-                           {"汇总": pd.DataFrame({"仓库": ["A仓", "B仓"], "金额": [1234.5, 99], "占比": [0.9, 0.1]})},
-                           titles={"汇总": "测试汇总"}, notes={"汇总": ["结论 1"]})
+            p = save_excel(
+                os.path.join(tmp, "t.xlsx"),
+                {
+                    "汇总": pd.DataFrame(
+                        {"仓库": ["A仓", "B仓"], "金额": [1234.5, np.float64("inf")], "占比": [0.9, 0.1]}
+                    ),
+                    "2026/09*明细?[1]:表": pd.DataFrame({"笔数": [np.int64(5)]}),
+                },
+                titles={"汇总": "测试汇总"},
+                notes={"汇总": ["结论 1"]},
+            )
             wb = openpyxl.load_workbook(p)
             ws = wb["汇总"]
             cells = " ".join(str(c.value) for row in ws.iter_rows(max_row=3) for c in row if c.value)
             self.assertIn(MARK, cells)
+            self.assertEqual(ws.cell(5, 2).value, 1234.5)
+            self.assertIsNone(ws.cell(6, 2).value)  # inf 转为空单元格
             self.assertTrue(ws.freeze_panes)
             self.assertGreater(ws.column_dimensions["A"].width or 0, 6)
+            self.assertIn("2026_09_明细__1__表", wb.sheetnames)
+            wb.close()
         finally:
             shutil.rmtree(tmp)
+
+    def test_dept_diff_bool_vs_int(self):
+        import dept
+        self.assertTrue(dept._diff(1, True))
+        self.assertTrue(dept._diff(False, 0))
+        self.assertEqual(dept._diff(1.0, 1), [])
 
 
 class T05_Stamp(unittest.TestCase):
     def test_stamp_idempotent(self):
-        import pandas as pd
         import openpyxl
+        import pandas as pd
+        from pypdf import PdfWriter
         tmp = tempfile.mkdtemp()
         try:
             p = os.path.join(tmp, "x.xlsx")
@@ -305,6 +336,13 @@ class T05_Stamp(unittest.TestCase):
                 html_out = fh.read()
             self.assertIn("&lt;内部&gt;", html_out)
             self.assertNotIn("<内部>", html_out)
+            # 0 页空白 PDF 不崩溃
+            zero_pdf = os.path.join(tmp, "empty.pdf")
+            with open(zero_pdf, "wb") as fh:
+                PdfWriter().write(fh)
+            r_pdf = run(os.path.join(COMPANY, "stamp_internal.py"), zero_pdf)
+            self.assertEqual(r_pdf.returncode, 0, r_pdf.stdout + r_pdf.stderr)
+            self.assertIn("0 页", r_pdf.stdout)
         finally:
             shutil.rmtree(tmp)
 
@@ -345,6 +383,36 @@ shell.kill()
 
 
 class T09_TermGuard(unittest.TestCase):
+    def test_stop_tree_protects_server_pgid_and_keeps_matplotlib_cache(self):
+        import importlib.util
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("term_guard_mod", os.path.join(COMPANY, "term_guard.py"))
+        tg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tg)
+
+        self.assertIn("matplotlib", tg.KEEP_IN_TMP)
+        # server_pid=100, pgid=100; child pid=200 shares pgid=100 -> killpg(100) must NOT fire, only kill(200)
+        table = {
+            100: (1, 100, 10.0, ["open-terminal", "run"]),
+            200: (100, 100, 12.0, ["python3", "slow.py"]),
+            201: (200, 201, 13.0, ["sleep", "999"]),
+        }
+        killed_pgids = []
+        killed_pids = []
+        with (
+            patch.object(tg.os, "killpg", side_effect=lambda g, s: killed_pgids.append((g, s))),
+            patch.object(tg.os, "kill", side_effect=lambda p, s: killed_pids.append((p, s))),
+            patch.object(tg.os, "getpgid", return_value=100),
+            patch.object(tg.time, "sleep"),
+        ):
+            n = tg.stop_tree(table, 200, server_pid=100)
+        self.assertEqual(n, 2)
+        self.assertNotIn(100, {g for g, _ in killed_pgids})
+        self.assertIn(201, {g for g, _ in killed_pgids})
+        self.assertNotIn(100, {p for p, _ in killed_pids})
+        self.assertEqual({p for p, _ in killed_pids}, {200, 201})
+
     @unittest.skipUnless(os.path.isdir("/proc"), "需要 Linux /proc")
     def test_kill_long_keep_shell_and_clean_tmp(self):
         tmp = tempfile.mkdtemp()

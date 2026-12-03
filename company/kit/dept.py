@@ -132,9 +132,19 @@ def _load_notes(root):
 
 def _save_notes(root, text):
     p = _notes_path(root)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(text.rstrip() + "\n")
+    folder = os.path.dirname(p)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".部门说明_", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text.rstrip() + "\n")
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _log(root, action, detail, by):
@@ -382,6 +392,9 @@ def _diff(expect, got, path=""):
         for k in got:
             if k not in expect:
                 out.append(f"{path}{k}：多出（{got[k]}）")
+        return out
+    if isinstance(expect, bool) != isinstance(got, bool):
+        out.append(f"{path.rstrip('.')}：应为 {expect!r}，实际 {got!r}")
         return out
     if isinstance(expect, (int, float)) and isinstance(got, (int, float)) and not isinstance(expect, bool):
         if abs(expect - got) > 1e-6 * max(1.0, abs(expect)):

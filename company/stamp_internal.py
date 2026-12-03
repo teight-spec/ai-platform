@@ -19,54 +19,83 @@ import html
 import os
 import re
 import sys
+import tempfile
 
 MARK = "内部文件，禁止外传"
 GRAY = "808080"
+_PDF_FONT = None
+
+
+def _atomic_save(path, writer):
+    abs_path = os.path.abspath(path)
+    folder = os.path.dirname(abs_path) or "."
+    ext = os.path.splitext(abs_path)[1]
+    fd, tmp = tempfile.mkstemp(prefix=".stamp_", suffix=ext, dir=folder)
+    os.close(fd)
+    try:
+        try:
+            st = os.stat(abs_path)
+            os.chmod(tmp, st.st_mode & 0o7777)
+        except OSError:
+            pass
+        writer(tmp)
+        os.replace(tmp, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- xlsx
 def stamp_xlsx(path, mark, dry=False):
     import openpyxl
-    from openpyxl.styles import Font, Alignment
+    from openpyxl.styles import Alignment, Font
 
-    wb = openpyxl.load_workbook(path)  # 保留公式（不加 data_only）
-    touched = []
-
-    for ws in wb.worksheets:
-        # 1) 页脚：打印/页面布局视图可见，不占用任何单元格
-        foot = ws.oddFooter.right.text or ""
-        if mark not in foot:
-            ws.oddFooter.right.text = (foot + "  " if foot else "") + mark
-            ws.oddFooter.right.size = 9
-            ws.oddFooter.right.color = GRAY
-        ws.evenFooter.right.text = ws.oddFooter.right.text
-        ws.firstFooter.right.text = ws.oddFooter.right.text
-
-        # 2) 标题行：仅当 A1 是纯文本（非公式、非空）时，追加到标题末尾
-        a1 = ws["A1"]
-        v = a1.value
-        if isinstance(v, str) and v.strip() and not v.startswith("="):
-            if mark not in v:
-                a1.value = f"{v}　【{mark}】"
-                touched.append(ws.title)
-        elif v is None:
-            # A1 空 → 直接写标注（不影响任何公式）
-            a1.value = f"【{mark}】"
-            a1.font = Font(size=9, color=GRAY, bold=True)
-            a1.alignment = Alignment(horizontal="left", vertical="center")
-            touched.append(ws.title)
-        # A1 是公式或数字 → 只靠页脚，不动它
-
-    # 3) 文档属性
+    keep_vba = path.lower().endswith(".xlsm")
+    wb = openpyxl.load_workbook(path, keep_vba=keep_vba)  # 保留公式与宏（不加 data_only）
     try:
-        wb.properties.keywords = mark
-        wb.properties.category = mark
-    except Exception:
-        pass
+        touched = []
 
-    if not dry:
-        wb.save(path)
-    return f"xlsx: {len(wb.worksheets)} 页设页脚；标题行标注 {len(touched)} 页"
+        for ws in wb.worksheets:
+            # 1) 页脚：打印/页面布局视图可见，不占用任何单元格
+            foot = ws.oddFooter.right.text or ""
+            if mark not in foot:
+                ws.oddFooter.right.text = (foot + "  " if foot else "") + mark
+                ws.oddFooter.right.size = 9
+                ws.oddFooter.right.color = GRAY
+            ws.evenFooter.right.text = ws.oddFooter.right.text
+            ws.firstFooter.right.text = ws.oddFooter.right.text
+
+            # 2) 标题行：仅当 A1 是纯文本（非公式、非空）时，追加到标题末尾
+            a1 = ws["A1"]
+            v = a1.value
+            if isinstance(v, str) and v.strip() and not v.startswith("="):
+                if mark not in v:
+                    a1.value = f"{v}　【{mark}】"
+                    touched.append(ws.title)
+            elif v is None:
+                # A1 空 → 直接写标注（不影响任何公式）
+                a1.value = f"【{mark}】"
+                a1.font = Font(size=9, color=GRAY, bold=True)
+                a1.alignment = Alignment(horizontal="left", vertical="center")
+                touched.append(ws.title)
+            # A1 是公式或数字 → 只靠页脚，不动它
+
+        # 3) 文档属性
+        try:
+            wb.properties.keywords = mark
+            wb.properties.category = mark
+        except Exception:
+            pass
+
+        n_sheets = len(wb.worksheets)
+        if not dry:
+            _atomic_save(path, wb.save)
+    finally:
+        wb.close()
+    return f"xlsx: {n_sheets} 页设页脚；标题行标注 {len(touched)} 页"
 
 
 # ---------------------------------------------------------------- docx
@@ -109,16 +138,16 @@ def stamp_docx(path, mark, dry=False):
         pass
 
     if not dry:
-        doc.save(path)
+        _atomic_save(path, doc.save)
     return f"docx: {n} 处页脚 + 正文首行标注"
 
 
 # ---------------------------------------------------------------- pptx
 def stamp_pptx(path, mark, dry=False):
     from pptx import Presentation
-    from pptx.util import Pt, Emu
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN
+    from pptx.util import Emu, Pt
 
     prs = Presentation(path)
     W, H = prs.slide_width, prs.slide_height
@@ -154,7 +183,7 @@ def stamp_pptx(path, mark, dry=False):
         pass
 
     if not dry:
-        prs.save(path)
+        _atomic_save(path, prs.save)
     return f"pptx: {n} 页加标注（共 {len(prs.slides)} 页）"
 
 
@@ -183,22 +212,19 @@ def stamp_html(path, mark, dry=False):
     else:
         s += block
     if not dry:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(s)
+        def _write_html(dst):
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(s)
+
+        _atomic_save(path, _write_html)
     return "html: 已加右下角标注条（含打印样式）"
 
 
 # ---------------------------------------------------------------- pdf
-def stamp_pdf(path, mark, dry=False):
-    try:
-        from pypdf import PdfReader, PdfWriter
-        from reportlab.pdfgen import canvas as rl_canvas
-        from reportlab.pdfbase import pdfmetrics
-        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    except ImportError:
-        return "pdf: 跳过（缺 pypdf/reportlab，建议在源 docx/pptx 上打标注后再导出）"
-
-    import io
+def _resolve_pdf_font(pdfmetrics, UnicodeCIDFont):
+    global _PDF_FONT
+    if _PDF_FONT is not None:
+        return _PDF_FONT
     fontname = "Helvetica"
     # 优先嵌入文泉驿（任何阅读器都能显示）；没有再用 STSong-Light（不嵌入，部分阅读器显示不出）
     for ttf in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "wqy-zenhei.ttc"),
@@ -218,10 +244,27 @@ def stamp_pdf(path, mark, dry=False):
             fontname = "STSong-Light"
         except Exception:
             pass
+    _PDF_FONT = fontname
+    return _PDF_FONT
+
+
+def stamp_pdf(path, mark, dry=False):
+    try:
+        from pypdf import PdfReader, PdfWriter
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfgen import canvas as rl_canvas
+    except ImportError:
+        return "pdf: 跳过（缺 pypdf/reportlab，建议在源 docx/pptx 上打标注后再导出）"
+
+    import io
+    fontname = _resolve_pdf_font(pdfmetrics, UnicodeCIDFont)
 
     with open(path, "rb") as f:
         raw_pdf = f.read()
     reader = PdfReader(io.BytesIO(raw_pdf))
+    if not reader.pages:
+        return "pdf: 空白文档（0 页），跳过"
     # 幂等：最后一页已有标注就跳过（重复运行不叠加）
     try:
         if mark in (reader.pages[-1].extract_text() or ""):
@@ -242,8 +285,11 @@ def stamp_pdf(path, mark, dry=False):
         page.merge_page(PdfReader(buf).pages[0])
         writer.add_page(page)
     if not dry:
-        with open(path, "wb") as f:
-            writer.write(f)
+        def _write_pdf(dst):
+            with open(dst, "wb") as fh:
+                writer.write(fh)
+
+        _atomic_save(path, _write_pdf)
     return f"pdf: {len(reader.pages)} 页加页脚标注"
 
 

@@ -20,6 +20,15 @@ x-term-common: &term-common
   command: ["run"]
   mem_limit: 1g
   cpu_shares: 512
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8000),3); s.close()"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
   networks: [backend]
   depends_on:
     init-folders:
@@ -94,6 +103,8 @@ services:
       - ${NAS_VOLUME}/AI总裁办:/depts/总裁办:ro
     mem_limit: 384m
     cpu_shares: 512
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
       interval: 30s
@@ -109,7 +120,7 @@ services:
     restart: unless-stopped
     depends_on:
       cost-gate:
-        condition: service_started
+        condition: service_healthy
     ports:
       - "${WEBUI_PORT}:8080"
     environment:
@@ -163,6 +174,11 @@ services:
       - ./data/open-webui:/app/backend/data
     mem_limit: 2g
     cpu_shares: 1024
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
     networks: [frontend, backend]
 
   # ---- 4. 部门终端（断外网；只挂本部门文件夹）-----------------------------
