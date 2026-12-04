@@ -22,3 +22,8 @@ blocker:
 已有的负例（检查器对违规样本失败，不是模型分数）:
 - policy_check.py 对未打内部标注的 xlsx 退出码为 1，并打印「缺少内部标注」。
 - company/tests/test_policy_check.py 对其余规则使用违规样本，11 项通过。
+variant_shas:
+- A: 3c58bb4 cursor/agent-text-audit-f2af
+- B: 530983b cursor/ablation-domain-text-f2af
+- C: 0166c07 cursor/ablation-minimal-text-f2af
+这三个提交都在打分运行之前。B 和 C 没有合并。
