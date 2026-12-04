@@ -1,0 +1,24 @@
+recorded_at_utc: 2026-12-04T06:53:19Z
+preregistration_commit: 78e99660d1c0330688c5aadff19dd807ca2da1c6
+preregistration_file_time: 2026-12-04T06:46:07Z
+preregistration_commit_time: 2026-12-04 06:46:19 +0000
+this_note_is_after_that_commit: yes
+scored_runs: 0
+
+blocker:
+没有做 A/B/C 的隔离复现，也没有填写任何分数。
+
+1. 仓库里的部门助手由 cost-gate/owui_setup.py 把系统提示词写进 Open WebUI。本环境没有智谱或其它模型密钥，也没有 cursor-agent / openai 命令，无法用「只含待测文本」的系统提示词启动助手。
+2. 本会话能启动的子代理带有 Cursor 自己的系统提示词，不能换成 A/B/C 三份文本，也不能关掉。用它们打分会把提示词差异和 Cursor 提示词混在一起，不能当作本协议要求的隔离复现。
+3. 因此没有评委模型读盲化 diff，也没有 3×3 次运行。task_score.py 只实现了预注册里的 8 分自动探针，judge 字段保持 null。没有输出目录时它不打分。
+
+变体提交（检查器相同，只改待测文本；本文件写完后才建立，不打分）:
+- A: 本分支。机械替换之后仍然保留的技能和提示词。
+- B: cursor/ablation-domain-text-f2af 。只留系统提示词、INDEX 和三份公司技能。
+- C: cursor/ablation-minimal-text-f2af 。只留最短系统提示词，不放技能正文。
+
+按预注册规则，没有中位分，就不能用这条规则删除更大的文本集。上游操作手册（create/edit/format 的操作步骤、ooxml、pptxgenjs、slide-types、pitfalls、editing）因此保留。
+
+已有的负例（检查器对违规样本失败，不是模型分数）:
+- policy_check.py 对未打内部标注的 xlsx 退出码为 1，并打印「缺少内部标注」。
+- company/tests/test_policy_check.py 对其余规则使用违规样本，11 项通过。

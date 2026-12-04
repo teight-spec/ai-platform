@@ -35,7 +35,7 @@
 | `company/office2pdf.py` | 并发隔离的用户配置目录调用 LibreOffice 无头导出 PDF |
 | `company/term_guard.py` | 部门终端后台守护：自动终止超过 20 分钟的失控子进程树（保护终端主进程与交互式 Shell），定时清理 `/tmp` 过期临时文件 |
 | `term-image/Dockerfile` | 办公增强版终端镜像定义（基于 Open Terminal 补装 LibreOffice/Poppler/ReportLab/xlrd/中文字体） |
-| `docs/weekly-reconciliation-guide.md` | 数字周报补表对账、预审编号锁定与同版交付核验说明 |
+| `docs/weekly-reconciliation-guide.md` | 数字周报入口。命令与缺数规则在 `weekly.py --help`，这里只保留同版目录和「回执不是签名」 |
 
 ## 快速开始
 
