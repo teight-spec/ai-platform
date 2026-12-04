@@ -12,39 +12,18 @@ description: "Use when tasks involve reading, creating, or reviewing PDF files w
 - Validate final rendering before delivery.
 
 ## Workflow
-1. Prefer visual review: render PDF pages to PNGs and inspect them.
-   - Use `pdftoppm` if available.
-   - If unavailable, install Poppler or ask the user to review the output locally.
+1. Prefer visual review: `pdftoppm -png` the pages and inspect them. If `pdftoppm` is missing, say so and stop. Do not install Poppler.
 2. Use `reportlab` to generate PDFs when creating new documents.
 3. Use `pdfplumber` (or `pypdf`) for text extraction and quick checks; do not rely on it for layout fidelity.
 4. After each meaningful update, re-render pages and verify alignment, spacing, and legibility.
 
 ## Temp and output conventions
-- Use `tmp/pdfs/` for intermediate files; delete when done.
-- Write final artifacts under `output/pdf/` when working in this repo.
-- Keep filenames stable and descriptive.
 
-## Dependencies (install if missing)
-Prefer `uv` for dependency management.
+Use `mktemp -d` for intermediate files. Write the finished file in the department output directory from the system prompt. Do not create `tmp/pdfs/` or `output/pdf/`.
 
-Python packages:
-```
-uv pip install reportlab pdfplumber pypdf
-```
-If `uv` is unavailable:
-```
-python3 -m pip install reportlab pdfplumber pypdf
-```
-System tools (for rendering):
-```
-# macOS (Homebrew)
-brew install poppler
+## Dependencies
 
-# Ubuntu/Debian
-sudo apt-get install -y poppler-utils
-```
-
-If installation isn't possible in this environment, tell the user which dependency is missing and how to install it locally.
+reportlab, pdfplumber, pypdf, and Poppler are already installed. Do not run a package installer. If a command is missing, tell the user its name and stop.
 
 ## Environment
 No required environment variables.

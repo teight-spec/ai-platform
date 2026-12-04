@@ -110,11 +110,7 @@ Run `formula_check.py` for static validation. Use `libreoffice_recalc.py` for dy
 
 ## Financial Color Standard
 
-| Cell Role | Font Color | Hex Code |
-|-----------|-----------|----------|
-| Hard-coded input / assumption | Blue | `0000FF` |
-| Formula / computed result | Black | `000000` |
-| Cross-sheet reference formula | Green | `00B050` |
+Do not copy color codes from memory. `scripts/style_audit.py` (`TEMPLATE_SLOT_ROLES`, `BLUE_RGB`, `BLACK_RGB`, `GREEN_RGB`) is the financial-model check. Company chart and slide colors are a different palette: `/opt/company/kit/theme.json`. `policy_check.py` rejects any other explicit sRGB color in a pptx.
 
 ## Key Rules
 

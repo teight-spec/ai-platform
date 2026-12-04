@@ -3,12 +3,14 @@
 """
 term_guard.py —— 部门终端守护
 
-由 term_entry.sh 在部门终端启动时放到后台运行，只用 Python 标准库，做两件事：
+由 term_entry.sh 在部门终端启动时放到后台运行，做三件事：
   1. 超时命令终止：助手通过终端执行的命令（Open Terminal 的 /execute，进程形如 /bin/sh -c ...）
      运行超过 TERM_CMD_MAX_MIN 分钟（默认 20）就连同它的子进程一起结束（先 SIGTERM，10 秒后 SIGKILL）。
      Open Terminal 自己不会结束卡住的命令，一个死循环会一直占着部门终端的 CPU 和内存。
      员工在网页「终端」面板里手动打开的交互式 shell 不受影响。
-  2. 临时文件清理：每小时清一次 /tmp 下超过 TERM_TMP_KEEP_HOURS 小时（默认 24）没动过的临时文件和目录
+  2. 安装命令终止：同一类 sh -c 里直接执行 pip / npm / apt-get / apt / brew / uv pip 的 install 时，
+     连同子进程结束。判断在 kit/policy_check.py。
+  3. 临时文件清理：每小时清一次 /tmp 下超过 TERM_TMP_KEEP_HOURS 小时（默认 24）没动过的临时文件和目录
      （助手按规定用 mktemp -d 建临时目录；部门终端长期不重建，残留会越积越多）。
 
 日志直接打到容器日志（Container Manager → 容器 → 日志），每次终止或清理都有一行记录。
@@ -167,10 +169,25 @@ def clean_tmp(now_ts):
     return n
 
 
+def _policy():
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit", "policy_check.py")
+    spec = importlib.util.spec_from_file_location("policy_check", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def scan(server_pid):
     table = proc_table()
     now = uptime()
     killed = 0
+    policy = _policy()
+    for pid, cmd in policy.install_commands(table, server_pid):
+        n = stop_tree(table, pid, server_pid=server_pid)
+        killed += 1
+        log(f"终止安装命令（终端不能装包，连同子进程共 {n} 个）：{cmd[:200]}")
+    table = proc_table()
     for pid, minutes, cmd in long_commands(table, server_pid, now):
         n = stop_tree(table, pid, server_pid=server_pid)
         killed += 1
