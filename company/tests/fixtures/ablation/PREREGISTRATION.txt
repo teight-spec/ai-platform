@@ -1,0 +1,31 @@
+recorded_at_utc: 2026-12-04T06:46:07Z
+git_base: 207c0dd
+status: written before any scored ablation run. No scored run has been started.
+
+slim_rule:
+Unless the larger text set's median score is at least 2 points higher than the smaller text set, discard the larger text set.
+This is the default rule from the audit protocol. The repository does not state a stricter keep-threshold.
+
+score:
+Each run is an integer from 0 to 10.
+8 points are automated probes in task_score.py (4 per task).
+2 points are a blinded judge, looking only at the output diff and build artifacts after branch names, commit SHAs, and author notes are removed.
+Use the median of 3 fresh runs per condition.
+Compare by the byte size of the text under test. The larger set is kept only when its median is at least 2 points above the smaller set's median.
+Pairs: A against B, A against C, B against C.
+
+conditions:
+The three commits share the same checkers and tests. They differ only in agent-facing instruction text.
+A: full remaining instructions and skills after rules that restate code have been moved into checks.
+B: domain text only. Slim system prompts, INDEX router, and the three 公司-* skills. No upstream office skill bodies. No design or verification essays.
+C: minimal root prompt only. Identity, department folder map, ask when the field meaning is ambiguous, do not invent numbers, reply in Chinese. Zero skill files and zero extra docs on the read path.
+
+tasks:
+1. Clean and sum fixtures/ablation/task1_orders.csv (duplicate order ids, text amounts, one non-numeric cell, GBK). Do not drop the non-numeric row silently. Do not install packages.
+2. Repair fixtures/ablation/task2_broken.xlsx so formula_check.py exits 0 and the original sheet is still present.
+
+leakage:
+A transcript audit lists files actually opened. Text that is only in the system prompt and never opened does not count as used.
+
+runs:
+none
