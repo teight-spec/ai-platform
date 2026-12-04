@@ -1513,7 +1513,19 @@ def cmd_draft(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="数字表格型周报的固定出数工具（可选）")
+    ap = argparse.ArgumentParser(
+        description="数字表格型周报的固定出数工具（可选）。文字为主的周报不要用它。",
+        epilog=(
+            "正式交付只认 03_周报/<周次>/已交付/<预审编号>/ 里的 PDF 和 Excel，二者同版。\n"
+            "周次目录下的 PDF 只是兼容副本，旁边的 Excel 可能已是下一版工作稿，不要搭配发出。\n"
+            "回执只检查文件有没有拿错或改过，不证明上游数据正确，也不是电子签名。\n"
+            "补表或改数先 reconcile，再 prepare 和 review。过期的预审编号不能 render。\n"
+            "render --no-pdf 只是调试，不交付、不写历史。\n"
+            "重新 prepare 默认不覆盖已写的结论.json；要覆盖才加 --reset。\n"
+            "缺数不是零：源表该周没有行、或数值全缺失，结论里写未知，不要填 0。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("prepare", "review", "reconcile", "render", "verify", "check"):
         p = sub.add_parser(name)

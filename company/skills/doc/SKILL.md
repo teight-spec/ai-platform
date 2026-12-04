@@ -12,60 +12,26 @@ description: "Use when the task involves reading, creating, or editing `.docx` d
 - Validate visual layout before delivery.
 
 ## Workflow
-1. Prefer visual review (layout, tables, diagrams).
-   - If `soffice` and `pdftoppm` are available, convert DOCX -> PDF -> PNGs.
-   - Or use `scripts/render_docx.py` (requires `pdf2image` and Poppler).
-   - If these tools are missing, install them or ask the user to review rendered pages locally.
+1. Prefer visual review (layout, tables, diagrams). Convert with `office2pdf.py`, then `pdftotext -layout` or `pdftoppm`. If those commands are missing, say which one and stop. Do not install them.
 2. Use `python-docx` for edits and structured creation (headings, styles, tables, lists).
 3. After each meaningful change, re-render and inspect the pages.
 4. If visual review is not possible, extract text with `python-docx` as a fallback and call out layout risk.
 5. Keep intermediate outputs organized and clean up after final approval.
 
 ## Temp and output conventions
-- Use `tmp/docs/` for intermediate files; delete when done.
-- Write final artifacts under `output/doc/` when working in this repo.
-- Keep filenames stable and descriptive.
 
-## Dependencies (install if missing)
-Prefer `uv` for dependency management.
+Use `mktemp -d` for intermediate files. Write the finished file in the department output directory from the system prompt. When a PDF is required, run `python3 /opt/company/office2pdf.py`. Do not create `tmp/docs/` or `output/doc/`.
 
-Python packages:
-```
-uv pip install python-docx pdf2image
-```
-If `uv` is unavailable:
-```
-python3 -m pip install python-docx pdf2image
-```
-System tools (for rendering):
-```
-# macOS (Homebrew)
-brew install libreoffice poppler
+## Dependencies
 
-# Ubuntu/Debian
-sudo apt-get install -y libreoffice poppler-utils
-```
-
-If installation isn't possible in this environment, tell the user which dependency is missing and how to install it locally.
+python-docx, LibreOffice, and Poppler are already installed. Do not run a package installer. If a command is missing, tell the user its name and stop.
 
 ## Environment
 No required environment variables.
 
-## Rendering commands
-DOCX -> PDF:
-```
-soffice -env:UserInstallation=file:///tmp/lo_profile_$$ --headless --convert-to pdf --outdir $OUTDIR $INPUT_DOCX
-```
+## Rendering
 
-PDF -> PNGs:
-```
-pdftoppm -png $OUTDIR/$BASENAME.pdf $OUTDIR/$BASENAME
-```
-
-Bundled helper:
-```
-python3 scripts/render_docx.py /path/to/file.docx --output_dir /tmp/docx_pages
-```
+Prefer `python3 /opt/company/office2pdf.py <file.docx>`. To inspect text, run `pdftotext -layout <file.pdf> -`. To inspect pages as images, run `pdftoppm -png`. `scripts/render_docx.py` is an optional helper when Poppler's Python bindings are already present.
 
 ## Quality expectations
 - Deliver a client-ready document: consistent typography, spacing, margins, and clear hierarchy.

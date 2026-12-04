@@ -503,28 +503,13 @@ python3 SKILL_DIR/scripts/xlsx_pack.py /tmp/xlsx_work/ /path/to/output.xlsx
 python3 SKILL_DIR/scripts/formula_check.py /path/to/output.xlsx
 ```
 
-`formula_check.py` will:
-1. Scan every cell for `<c t="e">` entries (cached error values) — all 7 error types
-2. Extract sheet name references from every `<f>` formula
-3. Verify each referenced sheet exists in `workbook.xml`
-
-Fix every reported error before delivery. Exit code 0 = safe to deliver.
+Fix every error it reports. Exit code 0 is required. What it scans is in the script docstring.
 
 ---
 
 ## Pre-Delivery Checklist
 
-Run through this list before handing the file to the user:
-
-- [ ] `formula_check.py` reports 0 errors
-- [ ] Every calculated cell has `<f>` — not just `<v>` with a number
-- [ ] `sharedStrings.xml` `count` and `uniqueCount` match actual `<si>` count
-- [ ] Every cell `s` attribute value is in range `0` to `cellXfs count - 1`
-- [ ] Every sheet in `workbook.xml` has a matching entry in `workbook.xml.rels`
-- [ ] Every `worksheets/sheetN.xml` file has a matching `<Override>` in `[Content_Types].xml`
-- [ ] Year columns use `s="11"` (format `0`, no thousands separator)
-- [ ] Cross-sheet reference formulas use `s="3"` (green font)
-- [ ] Assumption inputs use `s="1"` or `s="5"` or `s="7"` (blue font)
+`xlsx_pack.py` rejects XML that does not parse. `formula_check.py` must exit 0. For financial formatting, `style_audit.py` must exit 0. Those scripts are the checklist. A calculated value still has to be a formula, not a typed number.
 
 ---
 

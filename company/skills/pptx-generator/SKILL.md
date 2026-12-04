@@ -60,13 +60,13 @@ python -m markitdown presentation.pptx
 
 **Use when no template or reference presentation is available.**
 
-### Step 1: Research & Requirements
+### Step 1: Requirements
 
-Search to understand user requirements — topic, audience, purpose, tone, content depth.
+Ask the user who the deck is for, how many slides, and what to emphasize. Do not browse the web. This terminal has no outbound network.
 
-### Step 2: Select Color Palette & Fonts
+### Step 2: Colors and fonts
 
-Use the [Color Palette Reference](references/design-system.md#color-palette-reference) to select a palette matching the topic and audience. Use the [Font Reference](references/design-system.md#font-reference) to choose a font pairing.
+Load `/opt/company/kit/theme.json`. Do not pick another palette. Chinese text uses Microsoft YaHei. English text uses Arial.
 
 ### Step 3: Select Design Style
 
@@ -78,17 +78,7 @@ Classify **every slide** as exactly one of the [5 page types](references/slide-t
 
 ### Step 5: Generate Slide JS Files
 
-Create one JS file per slide in `slides/` directory. Each file must export a synchronous `createSlide(pres, theme)` function. Follow the [Slide Output Format](#slide-output-format) and the type-specific guidance in [slide-types.md](references/slide-types.md). Generate up to 5 slides concurrently using subagents if available.
-
-**Tell each subagent:**
-1. File naming: `slides/slide-01.js`, `slides/slide-02.js`, etc.
-2. Images go in: `slides/imgs/`
-3. Final PPTX goes in: `slides/output/`
-4. Dimensions: 10" x 5.625" (LAYOUT_16x9)
-5. Fonts: Chinese = Microsoft YaHei, English = Arial (or approved alternative)
-6. Colors: 6-char hex without # (e.g. `"FF0000"`)
-7. Must use the theme object contract (see [Theme Object Contract](#theme-object-contract))
-8. Must follow the [PptxGenJS API reference](references/pptxgenjs.md)
+Create one JS file per slide. Each file must export a synchronous `createSlide(pres, theme)` function. Follow the slide-type notes only for the page you are writing. Write the files in the department output directory, not in `slides/output/`. Do not spawn subagents. Do not use react-icons or sharp; use simple shapes. The theme object is `/opt/company/kit/theme.json` (`pptx_theme`).
 
 ### Step 6: Compile into Final PPTX
 
@@ -101,11 +91,11 @@ const pres = new pptxgen();
 pres.layout = 'LAYOUT_16x9';
 
 const theme = {
-  primary: "22223b",    // dark color for backgrounds/text
-  secondary: "4a4e69",  // secondary accent
-  accent: "9a8c98",     // highlight color
-  light: "c9ada7",      // light accent
-  bg: "f2e9e4"          // background color
+  primary: "2F6FB0",
+  secondary: "3A9A5B",
+  accent: "D9822B",
+  light: "8C8C8C",
+  bg: "FFFFFF"
 };
 
 for (let i = 1; i <= 12; i++) {  // adjust count as needed
@@ -114,7 +104,7 @@ for (let i = 1; i <= 12; i++) {  // adjust count as needed
   slideModule.createSlide(pres, theme);
 }
 
-pres.writeFile({ fileName: './output/presentation.pptx' });
+pres.writeFile({ fileName: process.env.DECK_PATH || "presentation.pptx" });
 ```
 
 Run with: `cd slides && node compile.js`
@@ -123,17 +113,9 @@ Run with: `cd slides && node compile.js`
 
 See [QA Process](references/pitfalls.md#qa-process).
 
-### Output Structure
+### Output
 
-```
-slides/
-├── slide-01.js          # Slide modules
-├── slide-02.js
-├── ...
-├── imgs/                # Images used in slides
-└── output/              # Final artifacts
-    └── presentation.pptx
-```
+Write the `.pptx` in the department output directory. Then run `python3 /opt/company/kit/policy_check.py --apply <输出目录>`. Do not leave the deck in `slides/output/`.
 
 ---
 
@@ -170,11 +152,11 @@ if (require.main === module) {
   const pres = new pptxgen();
   pres.layout = 'LAYOUT_16x9';
   const theme = {
-    primary: "22223b",
-    secondary: "4a4e69",
-    accent: "9a8c98",
-    light: "c9ada7",
-    bg: "f2e9e4"
+    primary: "2F6FB0",
+    secondary: "3A9A5B",
+    accent: "D9822B",
+    light: "8C8C8C",
+    bg: "FFFFFF"
   };
   createSlide(pres, theme);
   pres.writeFile({ fileName: "slide-01-preview.pptx" });
@@ -189,13 +171,13 @@ module.exports = { createSlide, slideConfig };
 
 The compile script passes a theme object with these **exact keys**:
 
-| Key | Purpose | Example |
-|-----|---------|---------|
-| `theme.primary` | Darkest color, titles | `"22223b"` |
-| `theme.secondary` | Dark accent, body text | `"4a4e69"` |
-| `theme.accent` | Mid-tone accent | `"9a8c98"` |
-| `theme.light` | Light accent | `"c9ada7"` |
-| `theme.bg` | Background color | `"f2e9e4"` |
+| Key | Purpose | Company value |
+|-----|---------|---------------|
+| `theme.primary` | Titles and key shapes | `"2F6FB0"` |
+| `theme.secondary` | Secondary series | `"3A9A5B"` |
+| `theme.accent` | Highlight | `"D9822B"` |
+| `theme.light` | Neutral | `"8C8C8C"` |
+| `theme.bg` | Background | `"FFFFFF"` |
 
 **NEVER use other key names** like `background`, `text`, `muted`, `darkest`, `lightest`.
 
@@ -244,6 +226,4 @@ slide.addText("03", {
 
 ## Dependencies
 
-- `pip install "markitdown[pptx]"` — text extraction
-- `npm install -g pptxgenjs` — creating from scratch
-- `npm install -g react-icons react react-dom sharp` — icons (optional)
+pptxgenjs, markitdown, LibreOffice, and Poppler are already installed. Do not run a package installer. Do not install react-icons or sharp. If a command is missing, tell the user its name and stop.

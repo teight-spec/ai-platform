@@ -1,0 +1,20 @@
+{
+  "primary": "2F6FB0",
+  "secondary": "3A9A5B",
+  "accent": "D9822B",
+  "light": "8C8C8C",
+  "dark": "262626",
+  "bg": "FFFFFF",
+  "surface": "F5F7FA",
+  "stamp": "808080",
+  "chart_extra": ["7B5EA7", "C0392B"],
+  "neutral": ["000000", "FFFFFF", "808080", "595959", "404040", "BFBFBF", "D9D9D9", "E3E7ED", "EEEEEE", "F5F7FA"],
+  "font": "Microsoft YaHei",
+  "pptx_theme": {
+    "primary": "2F6FB0",
+    "secondary": "3A9A5B",
+    "accent": "D9822B",
+    "light": "8C8C8C",
+    "bg": "FFFFFF"
+  }
+}
