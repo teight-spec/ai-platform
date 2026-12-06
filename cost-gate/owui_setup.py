@@ -519,7 +519,7 @@ class Setup:
                 line = line.strip().replace("，", ",")
                 if not line or line.startswith("#"):
                     continue
-                parts = [p.strip() for p in line.split(",")]
+                parts = [p.strip() for p in line.split(",", 3)]
                 if len(parts) < 4:
                     self.bad(f"第 {ln} 行格式不对（应为：姓名,登录名,部门,初始密码）：{line}")
                     continue

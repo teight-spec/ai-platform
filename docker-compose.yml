@@ -29,7 +29,6 @@ x-term-common: &term-common
     interval: 30s
     timeout: 5s
     retries: 3
-  networks: [backend]
   depends_on:
     init-folders:
       condition: service_completed_successfully
@@ -103,6 +102,8 @@ services:
       - ${NAS_VOLUME}/AI总裁办:/depts/总裁办:ro
     mem_limit: 384m
     cpu_shares: 512
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -110,7 +111,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-    networks: [frontend, backend]
+    networks: [frontend, net-gate]
 
   # ---- 3. Open WebUI（登录、界面、部门权限、定时任务）----------------------
   open-webui:
@@ -174,12 +175,14 @@ services:
       - ./data/open-webui:/app/backend/data
     mem_limit: 2g
     cpu_shares: 1024
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5)"]
       interval: 30s
       timeout: 5s
       retries: 5
-    networks: [frontend, backend]
+    networks: [frontend, net-gate, net-zc, net-cw, net-yx, net-zb]
 
   # ---- 4. 部门终端（断外网；只挂本部门文件夹）-----------------------------
   term-zc:
@@ -196,6 +199,7 @@ services:
       - ${NAS_VOLUME}/AI资材:/home/user/资材
       - ./company:/opt/company:ro
       - ./company/fonts:/usr/local/share/fonts/company:ro
+    networks: [net-zc]
 
   term-cw:
     <<: *term-common
@@ -211,6 +215,7 @@ services:
       - ${NAS_VOLUME}/AI财务:/home/user/财务
       - ./company:/opt/company:ro
       - ./company/fonts:/usr/local/share/fonts/company:ro
+    networks: [net-cw]
 
   term-yx:
     <<: *term-common
@@ -226,6 +231,7 @@ services:
       - ${NAS_VOLUME}/AI营销:/home/user/营销
       - ./company:/opt/company:ro
       - ./company/fonts:/usr/local/share/fonts/company:ro
+    networks: [net-yx]
 
   term-zb:
     <<: *term-common
@@ -244,8 +250,17 @@ services:
       - ${NAS_VOLUME}/AI营销:/home/user/各部门/营销:ro
       - ./company:/opt/company:ro
       - ./company/fonts:/usr/local/share/fonts/company:ro
+    networks: [net-zb]
 
 networks:
   frontend: {}
-  backend:
-    internal: true        # 终端所在网络，不能访问外网
+  net-gate:
+    internal: true        # Open WebUI 与费用闸门专用内网
+  net-zc:
+    internal: true        # 资材部终端隔离内网（断外网、不可访问其他部门终端或费用闸门）
+  net-cw:
+    internal: true        # 财务部终端隔离内网
+  net-yx:
+    internal: true        # 营销部终端隔离内网
+  net-zb:
+    internal: true        # 总裁办终端隔离内网

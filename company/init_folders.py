@@ -49,8 +49,14 @@ for name in sorted(os.listdir(BASE)):
             else:
                 item["msgs"].append(f"04_技能/{sk} 被部门改过，已保留；它会优先于公司技能，请管理员对照新版公司技能决定是否删除")
         for s in SUBDIRS:  # 尽量放开权限；群晖 ACL 文件夹可能不允许，失败不要紧，以写入测试为准
+            target = os.path.join(root, s)
             try:
-                os.chmod(os.path.join(root, s), 0o775)
+                if UID != 0:
+                    os.chown(target, UID, GID)
+            except OSError:
+                pass
+            try:
+                os.chmod(target, 0o775)
             except Exception:
                 pass
         sys.stdout.flush()

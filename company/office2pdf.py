@@ -61,7 +61,17 @@ def convert(src, outdir, keep, timeout=180):
             detail = (r.stderr or "").strip()[-500:] or (r.stdout or "").strip()[-500:]
             return False, f"转换失败（退出码 {r.returncode}）：{src}" + (f"\n{detail}" if detail else "")
         dst = os.path.join(outdir, os.path.basename(base) + ".pdf")
-        shutil.move(produced, dst)
+        fd, tmp_dst = tempfile.mkstemp(prefix=".office2pdf_", suffix=".tmp", dir=outdir)
+        os.close(fd)
+        try:
+            shutil.copyfile(produced, tmp_dst)
+            os.replace(tmp_dst, dst)
+        except Exception:
+            try:
+                os.unlink(tmp_dst)
+            except OSError:
+                pass
+            raise
         msg = f"已生成：{dst}"
         if ext in PPT_EXT and not keep:
             draft_dir = os.path.join(os.path.dirname(src), "底稿")

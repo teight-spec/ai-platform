@@ -81,8 +81,15 @@ def _in_draft(rel):
     return "底稿" in parts
 
 
-def _walk(root):
-    for dirpath, _dirs, filenames in os.walk(root):
+def _is_sealed_dir(dirpath):
+    return os.path.isfile(os.path.join(dirpath, "交付回执.json"))
+
+
+def _walk(root, skip_sealed=False):
+    for dirpath, dirs, filenames in os.walk(root):
+        if skip_sealed and _is_sealed_dir(dirpath):
+            dirs[:] = []
+            continue
         rel = os.path.relpath(dirpath, root)
         for name in sorted(filenames):
             if name.startswith(("~$", ".")):
@@ -178,9 +185,9 @@ def check_delivery(root):
         return [f"不是目录：{root}"]
     errors = []
     allowed = allowed_colors()
-    saw_script = False
-    saw_summary = False
-    for rel, path, name in _walk(root):
+    script_dirs = set()
+    summary_dirs = set()
+    for rel, path, name in _walk(root, skip_sealed=True):
         ext = os.path.splitext(name)[1].lower()
         body = ""
         if ext in SCRIPT_EXT:
@@ -193,11 +200,11 @@ def check_delivery(root):
             for hit in install_hits(body):
                 errors.append(f"含安装命令：{path}（{hit}）")
         if name == "script.py":
-            saw_script = True
+            script_dirs.add(os.path.dirname(path))
             if "save_summary" not in body:
                 errors.append(f"script.py 没有调用 save_summary：{path}")
         if name == "结果摘要.json":
-            saw_summary = True
+            summary_dirs.add(os.path.dirname(path))
         if ext in PPT_EXT and not _in_draft(rel):
             errors.append(f"PPT 不在底稿（给用户的应是 PDF）：{path}")
         if ext in STAMP_EXT and not has_mark(path):
@@ -208,21 +215,28 @@ def check_delivery(root):
                 errors.append(problem)
         if ext == ".pptx":
             errors.extend(_palette_errors(path, allowed))
-    if saw_script and not saw_summary:
-        errors.append(f"有 script.py 但没有 结果摘要.json：{root}")
+    for script_dir in sorted(script_dirs):
+        if script_dir not in summary_dirs:
+            errors.append(f"有 script.py 但没有 结果摘要.json：{script_dir}")
     return errors
 
 
 def apply_delivery(root):
-    """把不在底稿的 PPT 转成 PDF，再给目录打内部标注。"""
+    """把不在底稿的 PPT 转成 PDF，再给非封存目录内的文件打内部标注（绝不改动已封存交付回执目录）。"""
     root = os.path.abspath(root)
     ppt = []
-    for rel, path, name in _walk(root):
+    for rel, path, name in _walk(root, skip_sealed=True):
         if os.path.splitext(name)[1].lower() in PPT_EXT and not _in_draft(rel):
             ppt.append(path)
     if ppt:
         subprocess.run([sys.executable, os.path.join(COMPANY, "office2pdf.py"), *ppt], check=False)
-    subprocess.run([sys.executable, os.path.join(COMPANY, "stamp_internal.py"), root, "-r"], check=False)
+    stamp_targets = [
+        path
+        for _rel, path, name in _walk(root, skip_sealed=True)
+        if os.path.splitext(name)[1].lower() in STAMP_EXT
+    ]
+    if stamp_targets:
+        subprocess.run([sys.executable, os.path.join(COMPANY, "stamp_internal.py"), *stamp_targets], check=False)
 
 
 def main():

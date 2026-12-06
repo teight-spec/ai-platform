@@ -169,12 +169,19 @@ def clean_tmp(now_ts):
     return n
 
 
+_POLICY_MOD = None
+
+
 def _policy():
+    global _POLICY_MOD
+    if _POLICY_MOD is not None:
+        return _POLICY_MOD
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kit", "policy_check.py")
     spec = importlib.util.spec_from_file_location("policy_check", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    _POLICY_MOD = mod
     return mod
 
 

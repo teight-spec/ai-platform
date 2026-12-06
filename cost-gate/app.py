@@ -568,7 +568,10 @@ async def chat_completions(request: Request):
     url = f"{UPSTREAM_BASE}/chat/completions"
 
     try:
-        req = _client.build_request("POST", url, headers=upstream_headers(), json=body)
+        req_headers = upstream_headers()
+        if stream:
+            req_headers = {**req_headers, "Accept-Encoding": "identity"}
+        req = _client.build_request("POST", url, headers=req_headers, json=body)
         resp = await _client.send(req, stream=True)
     except Exception as e:
         log_call(dept=dept, endpoint="chat", model=model, stream=int(stream), prompt_tokens=0,
@@ -649,14 +652,17 @@ async def chat_completions(request: Request):
 
     async def relay():
         note = ""
+        final_status = 200
         try:
-            async for chunk in resp.aiter_raw():
+            async for chunk in resp.aiter_bytes():
                 scan(chunk)
                 yield chunk
         except asyncio.CancelledError:
+            final_status = 499
             note = "用户中途停止"
             raise
         except Exception as e:
+            final_status = 599
             note = f"流中断: {type(e).__name__}"
             raise
         finally:
@@ -674,7 +680,7 @@ async def chat_completions(request: Request):
             try:
                 log_call(dept=dept, endpoint="chat", model=model, stream=1, prompt_tokens=p,
                          completion_tokens=c, cached_tokens=cached, cost=calc_cost(p, c, cached),
-                         estimated=estimated, status=200, latency_ms=int((time.monotonic() - t0) * 1000),
+                         estimated=estimated, status=final_status, latency_ms=int((time.monotonic() - t0) * 1000),
                          note=note, **meta)
             except Exception:
                 pass
@@ -911,6 +917,26 @@ def auth_level(request: Request):
 
 def admin_ok(request: Request):
     return auth_level(request) == "admin"
+
+
+def csrf_ok(request: Request):
+    """阻止跨站 POST（CSRF）：校验 Sec-Fetch-Site 与 Origin/Referer 同源。"""
+    sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch and sec_fetch not in ("same-origin", "same-site", "none"):
+        return False
+    host = (request.headers.get("host") or "").strip().lower()
+    for hdr in ("origin", "referer"):
+        val = (request.headers.get(hdr) or "").strip()
+        if not val:
+            continue
+        parsed = urllib.parse.urlparse(val)
+        if not parsed.netloc or (host and parsed.netloc.lower() != host):
+            return False
+    return True
+
+
+def csrf_denied():
+    return Response("跨站请求被拒绝，请从本平台管理页操作。", status_code=403)
 
 
 def view_ok(request: Request):
@@ -1306,6 +1332,8 @@ def _csv_safe(v):
 async def admin_drift(request: Request):
     if not admin_ok(request):
         return need_auth()
+    if not csrf_ok(request):
+        return csrf_denied()
     from owui_setup import Setup
     f = await _form(request)
     async with Setup(OWUI_URL, f.get("email", ""), f.get("password", ""), DEPTS, EXEC_DEPT) as st:
@@ -1333,6 +1361,8 @@ async def admin_drift(request: Request):
 async def admin_budget(request: Request):
     if not admin_ok(request):
         return need_auth()
+    if not csrf_ok(request):
+        return csrf_denied()
     form = await _form(request)
     dept = form.get("dept", "")
     try:
@@ -1351,6 +1381,8 @@ async def admin_budget(request: Request):
 async def admin_testkey(request: Request):
     if not admin_ok(request):
         return need_auth()
+    if not csrf_ok(request):
+        return csrf_denied()
     if MOCK:
         return RedirectResponse("/admin?msg=" + urllib.parse.quote("当前是模拟模式，不会连接智谱，无需测试密钥。"), status_code=303)
     if not UPSTREAM_KEY:
@@ -1432,6 +1464,8 @@ def _result_page(title, log):
 async def admin_setup(request: Request):
     if not admin_ok(request):
         return need_auth()
+    if not csrf_ok(request):
+        return csrf_denied()
     from owui_setup import Setup
     f = await _form(request)
     log = await Setup(OWUI_URL, f.get("email", ""), f.get("password", ""), DEPTS, EXEC_DEPT).run_all(GATE_INTERNAL_URL, list(DEPTS), BASELINE_DIR)
@@ -1442,6 +1476,8 @@ async def admin_setup(request: Request):
 async def admin_users(request: Request):
     if not admin_ok(request):
         return need_auth()
+    if not csrf_ok(request):
+        return csrf_denied()
     from owui_setup import Setup
     f = await _form(request)
     log = await Setup(OWUI_URL, f.get("email", ""), f.get("password", ""), DEPTS, EXEC_DEPT).import_users(f.get("lines", ""))
