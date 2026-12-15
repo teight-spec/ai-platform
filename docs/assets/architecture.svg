@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" role="img" aria-label="共享 AI 平台内网数据流示意图">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8a9199"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="400" rx="18" fill="#f7f5ef"/>
+  <g font-family="'PingFang SC','Microsoft YaHei','Noto Sans SC',sans-serif">
+    <text x="36" y="42" font-size="14" fill="#5c6570">共享 AI 平台（雏形）· 内网数据流（示意，非界面截图）</text>
+
+    <rect x="24" y="80" width="170" height="88" rx="12" fill="#ffffff" stroke="#d9d4c7" stroke-width="1.5"/>
+    <text x="42" y="110" font-size="15" font-weight="600" fill="#1f2328">用户浏览器 :8030</text>
+    <text x="42" y="138" font-size="12.5" fill="#5c6570">按用户组登录</text>
+    <text x="42" y="158" font-size="12.5" fill="#5c6570">组内对话与文件处理</text>
+
+    <rect x="236" y="80" width="196" height="88" rx="12" fill="#ffffff" stroke="#d9d4c7" stroke-width="1.5"/>
+    <text x="254" y="110" font-size="15" font-weight="600" fill="#1f2328">Open WebUI</text>
+    <text x="254" y="138" font-size="12.5" fill="#5c6570">账号 / 分组 / 对话</text>
+    <text x="254" y="158" font-size="12.5" fill="#5c6570">模型助手与提示词</text>
+
+    <rect x="480" y="80" width="232" height="88" rx="12" fill="#e6f2ef" stroke="#0f766e" stroke-width="1.5"/>
+    <text x="498" y="110" font-size="15" font-weight="600" fill="#0b4f4a">cost-gate :8031</text>
+    <text x="498" y="138" font-size="12.5" fill="#0b4f4a">计价 · 月预算硬拦截</text>
+    <text x="498" y="158" font-size="12.5" fill="#0b4f4a">审计流水 · 配置基线</text>
+
+    <rect x="768" y="80" width="224" height="88" rx="12" fill="#fdf1e3" stroke="#b45309" stroke-width="1.5"/>
+    <text x="786" y="110" font-size="15" font-weight="600" fill="#7c4a12">上游模型 API</text>
+    <text x="786" y="138" font-size="12.5" fill="#7c4a12">智谱 GLM · HTTPS</text>
+    <text x="786" y="158" font-size="12.5" fill="#7c4a12">唯一出网口</text>
+
+    <rect x="236" y="222" width="196" height="92" rx="12" fill="#ffffff" stroke="#d9d4c7" stroke-width="1.5"/>
+    <text x="254" y="252" font-size="15" font-weight="600" fill="#1f2328">各组终端 · internal</text>
+    <text x="254" y="280" font-size="12.5" fill="#5c6570">断外网 · 非 root</text>
+    <text x="254" y="300" font-size="12.5" fill="#5c6570">cap_drop: ALL</text>
+
+    <rect x="480" y="222" width="232" height="92" rx="12" fill="#ffffff" stroke="#d9d4c7" stroke-width="1.5"/>
+    <text x="498" y="252" font-size="15" font-weight="600" fill="#1f2328">组共享目录</text>
+    <text x="498" y="280" font-size="12.5" fill="#5c6570">文件 / 数据 / 文档</text>
+    <text x="498" y="300" font-size="12.5" fill="#5c6570">按组隔离</text>
+
+    <rect x="768" y="222" width="224" height="92" rx="12" fill="#ffffff" stroke="#d9d4c7" stroke-width="1.5"/>
+    <text x="786" y="252" font-size="15" font-weight="600" fill="#1f2328">管理页 :8031</text>
+    <text x="786" y="280" font-size="12.5" fill="#5c6570">月度额度与花费监控</text>
+    <text x="786" y="300" font-size="12.5" fill="#5c6570">CSV 审计导出</text>
+
+    <line x1="194" y1="124" x2="232" y2="124" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+    <line x1="432" y1="124" x2="476" y2="124" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+    <line x1="712" y1="124" x2="764" y2="124" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+    <line x1="334" y1="168" x2="334" y2="218" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+    <line x1="432" y1="268" x2="476" y2="268" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+    <path d="M 768 268 H 736 V 190 H 596 V 172" fill="none" stroke="#8a9199" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+    <text x="36" y="362" font-size="13" fill="#5c6570">Open WebUI 与各组终端位于 internal 网络、无外网；cost-gate 按用户组密钥计费与限额，是通往上游模型的唯一出口。</text>
+  </g>
+</svg>

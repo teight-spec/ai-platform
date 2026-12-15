@@ -1,0 +1,38 @@
+# ==========================================================================
+#  本机模拟专用覆盖文件——只写和正式部署不一样的地方
+#  用法：docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+#  正式部署不要叠加本文件
+# ==========================================================================
+#  差异：
+#    1. 共享目录 → 本机 data-local\group-*（由 .env.local 的 DATA_ROOT 决定）
+#    2. 平台数据 → 本机 data-local\（和正式部署的 data\ 完全分开，互不覆盖）
+#    3. 费用闸门 → 默认打开模拟模式（GATE_MOCK=1），没有上游 key 也能测
+#    4. 办公版终端镜像 → 只在本机构建（见 term-image/Dockerfile）
+# ==========================================================================
+x-term-build: &term-build
+  build:
+    context: ./term-image
+    args:
+      BASE_IMAGE: ${IMAGE_TERMINAL}
+      # 容器内运行账号 = 宿主机的服务账号（用 `id <账号名>` 查到的 uid/gid）
+      TERM_UID: ${TERM_UID:-1000}
+      TERM_GID: ${TERM_GID:-100}
+
+services:
+  cost-gate:
+    environment:
+      GATE_MOCK: ${GATE_MOCK:-1}
+      GATE_MOCK_DELAY_MS: ${GATE_MOCK_DELAY_MS:-25}
+    volumes:
+      - ./data-local/cost-gate:/data
+
+  open-webui:
+    volumes:
+      - ./data-local/open-webui:/app/backend/data
+
+  term-a:
+    <<: *term-build
+  term-b:
+    <<: *term-build
+  term-admin:
+    <<: *term-build

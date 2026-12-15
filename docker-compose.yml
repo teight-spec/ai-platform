@@ -1,0 +1,207 @@
+# ==========================================================================
+#  多人共用 AI 平台（雏形）· docker-compose
+#  部署位置：任意 Docker 主机，例如 /srv/ai-platform
+#  访问：平台 http://<服务器地址>:8030 ；费用闸门 自检/管理 http://<服务器地址>:8031
+#  所有密钥与可调参数都在同目录的 .env 里，本文件一般不用改。
+#  示例里有两个普通用户组（A、B）和一个管理员组；要加组就照着复制 term-* 与对应网络。
+# ==========================================================================
+name: ai-platform
+
+x-term-common: &term-common
+  # 办公增强版终端镜像：先在本机构建（见 term-image/Dockerfile），再导入或推送到部署机
+  image: ${IMAGE_TERMINAL_OFFICE:-ai-term-office:1.1}
+  pull_policy: never
+  restart: unless-stopped
+  # Open Terminal 要求容器带 TTY
+  tty: true
+  stdin_open: true
+  # 启动包装：先在后台起守护（命令超过 20 分钟自动终止、每小时清理 /tmp 旧临时文件），再交给原版入口
+  entrypoint: ["/usr/bin/tini", "--", "/bin/bash", "/opt/terminal/term_entry.sh"]
+  command: ["run"]
+  mem_limit: 1g
+  cpu_shares: 512
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8000),3); s.close()"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+
+services:
+  # ---- 1. 费用闸门（唯一出网点：按用户组计价、限额、自检页、管理页）----
+  cost-gate:
+    image: ${IMAGE_OPENWEBUI}          # 复用 Open WebUI 镜像里的 Python，不用另外构建
+    pull_policy: missing
+    container_name: ai-cost-gate
+    restart: unless-stopped
+    entrypoint: ["python", "/gate/app.py"]
+    working_dir: /gate
+    ports:
+      - "${GATE_PORT}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY}
+      UPSTREAM_BASE: https://open.bigmodel.cn/api/paas/v4
+      GATE_MODELS: glm-5.3-flash
+      GATE_TEAMS: "a|A 组|${BUDGET_A}|${TEAM_KEY_A};b|B 组|${BUDGET_B}|${TEAM_KEY_B};admin|管理员组|${BUDGET_ADMIN}|${TEAM_KEY_ADMIN}"
+      GATE_ADMIN_TEAM: admin
+      GATE_ADMIN_PASSWORD: ${GATE_ADMIN_PASSWORD}
+      GATE_VIEWER_PASSWORD: ${GATE_VIEWER_PASSWORD}
+      PRICE_INPUT: ${PRICE_INPUT}
+      PRICE_OUTPUT: ${PRICE_OUTPUT}
+      PRICE_CACHED: ${PRICE_CACHED}
+      WARN_PCT: "80"
+      # 用量保护：单个对话累计费用上限（元）、单次请求输入上限（估算 tokens）；0 = 不限
+      CHAT_MAX_YUAN: ${CHAT_MAX_YUAN:-5}
+      MAX_INPUT_TOKENS: ${MAX_INPUT_TOKENS:-100000}
+      # 工具输出（命令输出、读文件）单条超过这么多字，只把开头和结尾发给模型；0 = 不截断
+      TOOL_OUTPUT_MAX_CHARS: ${TOOL_OUTPUT_MAX_CHARS:-12000}
+      # 长对话提示：上一轮输入 ≥ 这么多 tokens，或本对话费用 ≥ 单对话上限的这个百分比时，提示用户新开对话；0 = 不提示
+      CHAT_HINT_TOKENS: ${CHAT_HINT_TOKENS:-60000}
+      CHAT_HINT_PCT: ${CHAT_HINT_PCT:-60}
+      GATE_EXTRA_BODY: '{"thinking":{"type":"enabled","clear_thinking":false}}'
+      GATE_DB_PATH: /data/gate.db
+      OWUI_URL: http://open-webui:8080
+      GATE_INTERNAL_URL: http://cost-gate:8000
+    volumes:
+      - ./cost-gate:/gate:ro
+      - ./data/cost-gate:/data
+    mem_limit: 384m
+    cpu_shares: 512
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks: [frontend, net-gate]
+
+  # ---- 2. Open WebUI（登录、界面、用户组权限）----------------------
+  open-webui:
+    image: ${IMAGE_OPENWEBUI}
+    pull_policy: missing
+    container_name: ai-open-webui
+    restart: unless-stopped
+    depends_on:
+      cost-gate:
+        condition: service_healthy
+    ports:
+      - "${WEBUI_PORT}:8080"
+    environment:
+      TZ: Asia/Shanghai
+      WEBUI_NAME: 共享 AI 平台
+      WEBUI_URL: ${WEBUI_URL}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+      DEFAULT_LOCALE: zh-CN
+      # 账号：管理员建号，关闭自助注册（第一个注册的账号自动成为管理员，不受此限制）
+      ENABLE_SIGNUP: "False"
+      DEFAULT_USER_ROLE: user
+      # 模型：每个用户组一条连接，都指向费用闸门，每组一把密钥；前缀 = 用户组代码
+      ENABLE_OLLAMA_API: "False"
+      OPENAI_API_BASE_URLS: "http://cost-gate:8000/v1;http://cost-gate:8000/v1;http://cost-gate:8000/v1"
+      OPENAI_API_KEYS: "${TEAM_KEY_A};${TEAM_KEY_B};${TEAM_KEY_ADMIN}"
+      OPENAI_API_CONFIGS: '{"0":{"enable":true,"prefix_id":"a","model_ids":["glm-5.3-flash"],"headers":{"X-OWUI-Task":"{{TASK}}"}},"1":{"enable":true,"prefix_id":"b","model_ids":["glm-5.3-flash"],"headers":{"X-OWUI-Task":"{{TASK}}"}},"2":{"enable":true,"prefix_id":"admin","model_ids":["glm-5.3-flash"],"headers":{"X-OWUI-Task":"{{TASK}}"}}}'
+      ENABLE_FORWARD_USER_INFO_HEADERS: "True"
+      # 各组终端（初始化时再由费用闸门管理页的「一键初始化」设置访问权限）
+      TERMINAL_SERVER_CONNECTIONS: '[{"id":"term-a","name":"A 组终端","url":"http://term-a:8000","key":"${TERM_KEY_A}","auth_type":"bearer","enabled":true,"config":{"chat_uploads":"filesystem"}},{"id":"term-b","name":"B 组终端","url":"http://term-b:8000","key":"${TERM_KEY_B}","auth_type":"bearer","enabled":true,"config":{"chat_uploads":"filesystem"}},{"id":"term-admin","name":"管理员组终端","url":"http://term-admin:8000","key":"${TERM_KEY_ADMIN}","auth_type":"bearer","enabled":true,"config":{"chat_uploads":"filesystem"}}]'
+      # 省内存：不在本机加载向量模型/语音模型，不联网下载模型
+      RAG_EMBEDDING_ENGINE: openai
+      RAG_OPENAI_API_BASE_URL: http://cost-gate:8000/v1
+      RAG_OPENAI_API_KEY: ${TEAM_KEY_ADMIN}
+      RAG_EMBEDDING_MODEL: embedding-3
+      OFFLINE_MODE: "True"
+      ENABLE_VERSION_UPDATE_CHECK: "False"
+      # 省钱：关掉不需要的后台 AI 调用（保留自动生成对话标题）
+      ENABLE_TAGS_GENERATION: "False"
+      ENABLE_FOLLOW_UP_GENERATION: "False"
+      ENABLE_SEARCH_QUERY_GENERATION: "False"
+      ENABLE_RETRIEVAL_QUERY_GENERATION: "False"
+      ENABLE_AUTOCOMPLETE_GENERATION: "False"
+      # 关掉用不到的功能
+      ENABLE_WEB_SEARCH: "False"
+      ENABLE_IMAGE_GENERATION: "False"
+      ENABLE_CODE_INTERPRETER: "False"
+      ENABLE_CODE_EXECUTION: "False"
+      ENABLE_EVALUATION_ARENA_MODELS: "False"
+      ENABLE_COMMUNITY_SHARING: "False"
+      ENABLE_DIRECT_CONNECTIONS: "False"
+      # 管理员可以查看全部对话
+      ENABLE_ADMIN_CHAT_ACCESS: "True"
+      # 关掉 Open WebUI 自带的「个人记忆」：它会插进提示词，每人不同，破坏缓存、增加费用
+      # 注意：这几项只在第一次启动（新数据库）时生效；已有数据库以「一键初始化」为准，它会再强制关一次
+      ENABLE_MEMORIES: "False"
+      ENABLE_MEMORY_SYSTEM_CONTEXT: "False"
+      USER_PERMISSIONS_FEATURES_MEMORIES: "False"
+      # 单轮对话里助手最多连续调用工具的次数（原版默认 256）：防止模型在一轮里反复试错空转
+      CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS: "50"
+    volumes:
+      - ./data/open-webui:/app/backend/data
+    mem_limit: 2g
+    cpu_shares: 1024
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=5)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    networks: [frontend, net-gate, net-a, net-b, net-admin]
+
+  # ---- 3. 各组终端（断外网；只挂本组共享目录）-----------------------------
+  term-a:
+    <<: *term-common
+    container_name: ai-term-a
+    working_dir: /home/user/shared
+    environment:
+      TZ: Asia/Shanghai
+      OPEN_TERMINAL_API_KEY: ${TERM_KEY_A}
+      OPEN_TERMINAL_INFO: "这是 A 组的终端。本组共享目录：/home/user/shared。"
+    volumes:
+      - ${DATA_ROOT}/group-a:/home/user/shared
+      - ./terminal:/opt/terminal:ro
+    networks: [net-a]
+
+  term-b:
+    <<: *term-common
+    container_name: ai-term-b
+    working_dir: /home/user/shared
+    environment:
+      TZ: Asia/Shanghai
+      OPEN_TERMINAL_API_KEY: ${TERM_KEY_B}
+      OPEN_TERMINAL_INFO: "这是 B 组的终端。本组共享目录：/home/user/shared。"
+    volumes:
+      - ${DATA_ROOT}/group-b:/home/user/shared
+      - ./terminal:/opt/terminal:ro
+    networks: [net-b]
+
+  term-admin:
+    <<: *term-common
+    container_name: ai-term-admin
+    working_dir: /home/user/shared
+    environment:
+      TZ: Asia/Shanghai
+      OPEN_TERMINAL_API_KEY: ${TERM_KEY_ADMIN}
+      OPEN_TERMINAL_INFO: "这是管理员组的终端。本组共享目录：/home/user/shared；其他组的共享目录只读：/home/user/groups/a、/home/user/groups/b。"
+    volumes:
+      - ${DATA_ROOT}/group-admin:/home/user/shared
+      - ${DATA_ROOT}/group-a:/home/user/groups/a:ro
+      - ${DATA_ROOT}/group-b:/home/user/groups/b:ro
+      - ./terminal:/opt/terminal:ro
+    networks: [net-admin]
+
+networks:
+  frontend: {}
+  net-gate:
+    internal: true        # Open WebUI 与费用闸门专用内网
+  net-a:
+    internal: true        # A 组终端隔离内网（断外网、不可访问其他组终端或费用闸门）
+  net-b:
+    internal: true        # B 组终端隔离内网
+  net-admin:
+    internal: true        # 管理员组终端隔离内网

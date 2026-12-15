@@ -1,0 +1,23 @@
+# 密钥与本机配置（绝不进仓库）
+.env
+.env.local
+.env.ci
+# 运行数据、本机模拟数据、离线镜像
+data/
+data-local/
+镜像/
+*.tar
+# Python 缓存与虚拟环境
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+# 生成物与 Office 临时文件
+*.zip
+*.docx
+*.pptx
+*.pdf
+~$*
+Thumbs.db
+.DS_Store
